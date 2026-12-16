@@ -116,8 +116,10 @@ def plan_bank_colors(
     desired: Counter[RGB],
     mode: str,
     old_usage: Counter[RGB] | None = None,
+    locked_colors: set[RGB] | None = None,
 ) -> PalettePlan:
     palette = list(pair.palette_for(bank)[:16])
+    locked = set(locked_colors or ())
     usage = _slot_usage(pair, bank)
     existing = palette[1:16]
     exact = {
@@ -144,6 +146,27 @@ def plan_bank_colors(
                 break
             if color not in selected:
                 selected.append(color)
+        def force_color(color: RGB, protected: set[RGB]) -> bool:
+            if color in selected:
+                return True
+            if len(selected) < PALETTE_SLOTS:
+                selected.append(color)
+                return True
+            candidates = [
+                index
+                for index, chosen in enumerate(selected)
+                if chosen not in locked and chosen not in protected
+            ]
+            if not candidates:
+                return False
+            replace_index = min(
+                candidates,
+                key=lambda index: (combined.get(selected[index], 0), selected[index]),
+            )
+            selected[replace_index] = color
+            return True
+
+        forced_protected: set[RGB] = set()
         # A genuinely new hue family is added even if its usage is small,
         # but if the family already exists in the palette the new colour
         # must compete using the global usage counts like every other colour.
@@ -155,14 +178,19 @@ def plan_bank_colors(
                 continue
             if _hue_family(color) in existing_families:
                 continue
-            if len(selected) < PALETTE_SLOTS:
-                selected.append(color)
+            if force_color(color, set()):
+                forced_protected.add(color)
+        # Exact colours shared with another palette bank must stay exact in
+        # this bank too. Otherwise the same source colour can be preserved in
+        # one palette and approximated to a different shade in another,
+        # creating visible seams between adjacent metatiles.
+        for color, _count in sorted(
+            desired.items(), key=lambda item: (-item[1], item[0])
+        ):
+            if color not in locked or color in selected:
                 continue
-            replace_index = min(
-                range(len(selected)),
-                key=lambda index: (combined.get(selected[index], 0), selected[index]),
-            )
-            selected[replace_index] = color
+            if force_color(color, forced_protected):
+                forced_protected.add(color)
         while len(selected) < PALETTE_SLOTS:
             selected.append(selected[-1] if selected else palette[1])
 
@@ -233,6 +261,29 @@ def plan_bank_colors(
 
     if mode == "replace":
         representatives = _representatives(desired, PALETTE_SLOTS)
+        for color, _count in sorted(
+            desired.items(), key=lambda item: (-item[1], item[0])
+        ):
+            if color not in locked or color in representatives:
+                continue
+            if len(representatives) < PALETTE_SLOTS:
+                representatives.append(color)
+                continue
+            candidates = [
+                index
+                for index, chosen in enumerate(representatives)
+                if chosen not in locked
+            ]
+            if not candidates:
+                break
+            replace_index = min(
+                candidates,
+                key=lambda index: (
+                    desired.get(representatives[index], 0),
+                    representatives[index],
+                ),
+            )
+            representatives[replace_index] = color
         exact_slots = set(exact.values())
         replaceable = [slot for slot in range(1, 16) if slot not in exact_slots]
         protected = []

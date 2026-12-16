@@ -4596,17 +4596,38 @@ class ImportMap:
                 dict[int, int],
             ]
         ] = []
+        known_palette_colors = {
+            color
+            for palette in self.tilesets.palette_bank()[
+                : self.project.settings.num_pals_total
+            ]
+            for color in palette[1:16]
+        }
+        color_banks: dict[tuple[int, int, int], set[int]] = {}
+        for bank, counts in new_usage.items():
+            for color in counts:
+                color_banks.setdefault(color, set()).add(bank)
+        # A source colour used by edited art in more than one palette bank
+        # must resolve to the same final colour in all of them, even when it
+        # is a brand new colour that has to be added to each palette.
+        shared_new_colors = {
+            color for color, banks in color_banks.items() if len(banks) > 1
+        }
         for bank in sorted(set(old_usage) | set(new_usage)):
             old_palette = list(self.tilesets.palette_for(bank)[:16])
             existing = {old_palette[index] for index in range(1, 16)}
             desired: Counter[tuple[int, int, int]] = Counter()
+            locked_colors: set[tuple[int, int, int]] = set()
             ignored = 0
             for color, count in new_usage.get(bank, Counter()).items():
-                if color in existing:
-                    # Existing palette colours still take part in the global
-                    # usage comparison; otherwise a heavily used old colour
-                    # can be dropped just because it did not need adding.
+                if color in known_palette_colors or color in shared_new_colors:
+                    # Exact colours that already exist in any palette bank, or
+                    # that edited art shares across banks, must stay exact in
+                    # this bank too. Do not let the min-share filter or slot
+                    # competition approximate them to a different shade and
+                    # break seams with neighbouring art.
                     desired[color] = count
+                    locked_colors.add(color)
                     continue
                 if (
                     self.palette_min_share > 0
@@ -4630,6 +4651,7 @@ class ImportMap:
                 desired,
                 self.palette_mode,
                 old_usage=old_usage.get(bank, Counter()),
+                locked_colors=locked_colors,
             )
             if not plan.replaced_slots:
                 continue

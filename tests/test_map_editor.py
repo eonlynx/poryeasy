@@ -3523,6 +3523,159 @@ class PalettePolicyTests(unittest.TestCase):
         self.assertFalse(exact)
         self.assertEqual(palette, 0)
 
+    def test_shared_palette_colour_survives_in_other_bank(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ptmap-shared-palette-") as temp:
+            project = Path(temp) / "project"
+            make_synthetic_triple_project(project)
+            shared = (100, 150, 200)
+            palettes_dir = (
+                project
+                / "data"
+                / "tilesets"
+                / "primary"
+                / "test_primary"
+                / "palettes"
+            )
+            base = [(0, 0, 0)] * 16
+            base[1] = (255, 0, 0)
+            base[2] = (0, 0, 255)
+            base[3] = (0, 255, 0)
+            bank2 = list(base)
+            bank2[4] = shared
+            write_jasc(palettes_dir / "01.pal", base)
+            write_jasc(palettes_dir / "02.pal", bank2)
+            export_dir = Path(temp) / "export"
+            result = run_tool(
+                "export", "TestMap", "--output", str(export_dir), project=project
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            bottom = export_dir / "bottom.png"
+            with Image.open(bottom) as opened:
+                image = opened.convert("RGBA")
+            for offset in range(5):
+                image.putpixel((16 + offset, 0), shared + (255,))
+            image.save(bottom, format="PNG")
+            result = run_tool(
+                "import",
+                "TestMap",
+                "--input",
+                str(export_dir),
+                "--on-new",
+                "replace",
+                "--on-remove",
+                "keep",
+                "--palette-min-share",
+                "90",
+                project=project,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            bank1_text = (palettes_dir / "01.pal").read_text(encoding="ascii")
+            self.assertIn("100 150 200", bank1_text)
+            self.assertNotIn("ignored", result.stdout.lower())
+            verify_dir = Path(temp) / "verify"
+            result = run_tool(
+                "export", "TestMap", "--output", str(verify_dir), project=project
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            with Image.open(verify_dir / "bottom.png") as opened:
+                exported = opened.convert("RGBA")
+            for offset in range(5):
+                self.assertEqual(
+                    exported.getpixel((16 + offset, 0)), shared + (255,)
+                )
+
+    def test_new_colour_shared_across_banks_stays_equal(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ptmap-shared-new-") as temp:
+            project = Path(temp) / "project"
+            make_synthetic_triple_project(project)
+            shared = (100, 150, 200)
+            export_dir = Path(temp) / "export"
+            result = run_tool(
+                "export", "TestMap", "--output", str(export_dir), project=project
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            for name in ("bottom.png", "middle.png"):
+                path = export_dir / name
+                with Image.open(path) as opened:
+                    image = opened.convert("RGBA")
+                for offset in range(5):
+                    image.putpixel((16 + offset, 16), shared + (255,))
+                image.save(path, format="PNG")
+            result = run_tool(
+                "import",
+                "TestMap",
+                "--input",
+                str(export_dir),
+                "--on-new",
+                "replace",
+                "--on-remove",
+                "keep",
+                "--palette-min-share",
+                "90",
+                project=project,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            palettes_dir = (
+                project
+                / "data"
+                / "tilesets"
+                / "primary"
+                / "test_primary"
+                / "palettes"
+            )
+            for name in ("01.pal", "02.pal"):
+                self.assertIn(
+                    "100 150 200", (palettes_dir / name).read_text(encoding="ascii")
+                )
+            self.assertNotIn("ignored", result.stdout.lower())
+            verify_dir = Path(temp) / "verify"
+            result = run_tool(
+                "export", "TestMap", "--output", str(verify_dir), project=project
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            for name in ("bottom.png", "middle.png"):
+                with Image.open(verify_dir / name) as opened:
+                    exported = opened.convert("RGBA")
+                for offset in range(5):
+                    self.assertEqual(
+                        exported.getpixel((16 + offset, 16)), shared + (255,)
+                    )
+
+    def test_locked_colour_survives_usage_selection(self) -> None:
+        palette = [(0, 0, 0)] + [
+            (200 - index * 8, 40 + index, 120) for index in range(15)
+        ]
+
+        class FakeTileset:
+            def __init__(self) -> None:
+                self.metatiles: list[list[TileRef]] = []
+                self.patterns: list[bytes] = []
+
+            def pattern_at(self, global_index: int) -> bytes:
+                return self.patterns[global_index]
+
+        class FakePair:
+            def __init__(self) -> None:
+                self.primary = FakeTileset()
+                self.secondary = SimpleNamespace(metatiles=[])
+
+            def palette_for(self, index: int):
+                return palette
+
+        old_usage = Counter(
+            {(200 - index * 8, 40 + index, 120): 100 - index for index in range(15)}
+        )
+        shared = (80, 144, 184)
+        plan = plan_bank_colors(
+            FakePair(),
+            1,
+            Counter({shared: 1}),
+            "smart",
+            old_usage=old_usage,
+            locked_colors={shared},
+        )
+        self.assertIn(shared, plan.colors[1:16])
+
     def test_smart_palette_protects_last_colour_family(self) -> None:
         blue = [(20 + index * 15, 60, 180) for index in range(10)]
         green = (20, 180, 40)
