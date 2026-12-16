@@ -40,7 +40,7 @@ from ptmap.animation_sheet import _render_map_cell
 from ptmap.import_map import ImportMap
 from ptmap.palette_planner import plan_bank_colors
 from ptmap.project import Project
-from ptmap.tileset import TileRef, TilesetPair
+from ptmap.tileset import TileRef, Tileset, TilesetPair
 from ptmap.tileset_variants import create_layout_variants, sync_variants_from_base
 
 EXPANSION = Path(
@@ -3501,6 +3501,27 @@ class PalettePolicyTests(unittest.TestCase):
             self.assertIn("255 0 255", palette_text)
             self.assertNotIn("0 255 255", palette_text)
             self.assertIn("ignored", result.stdout.lower())
+
+    def test_palette_fallback_prefers_more_exact_colour_overlap(self) -> None:
+        black = (0, 0, 0)
+        bank0 = [black, (10, 10, 10), (200, 200, 200)] + [
+            (30 + index, 30 + index, 30 + index) for index in range(13)
+        ]
+        bank5 = [black, (12, 12, 12), (202, 202, 202), (95, 90, 55)] + [
+            (40 + index, 40 + index, 40 + index) for index in range(12)
+        ]
+        pixels = [((10, 10, 10, 255), 40), ((100, 95, 60, 255), 24)]
+        patch = b"".join(
+            bytes(color) * count for color, count in pixels
+        ) + bytes(4) * (64 - sum(count for _color, count in pixels))
+        tileset = Tileset.__new__(Tileset)
+        _pattern, palette, exact, _subs = tileset.quantize_patch(
+            patch,
+            allowed_palettes=[0, 5],
+            palette_bank=[bank0, bank0, bank0, bank0, bank0, bank5],
+        )
+        self.assertFalse(exact)
+        self.assertEqual(palette, 0)
 
     def test_smart_palette_protects_last_colour_family(self) -> None:
         blue = [(20 + index * 15, 60, 180) for index in range(10)]

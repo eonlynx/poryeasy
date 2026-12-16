@@ -532,12 +532,24 @@ class Tileset:
         best_palette = candidate_palettes[0]
         best_indices: dict[tuple[int, int, int], int] = {}
         best_error = math.inf
+        best_overlap = -1
         color_counts = Counter(opaque)
         for palette_index in candidate_palettes:
             palette = (
                 palette_bank[palette_index]
                 if palette_index < len(palette_bank)
                 else self.palette(palette_index)
+            )
+            available = {palette[index] for index in range(1, 16)}
+            # Without a preferred bank, keep the palette that preserves the
+            # most exact colours first. Only then use total error to break
+            # ties. Otherwise a single off-palette accent can move an entire
+            # tile to an unrelated bank and break colour seams with its
+            # neighbours.
+            overlap = sum(
+                pixel_count
+                for color, pixel_count in color_counts.items()
+                if color in available
             )
             indices: dict[tuple[int, int, int], int] = {}
             error = 0
@@ -557,7 +569,10 @@ class Tileset:
                     + (mapped[1] - color[1]) ** 2
                     + (mapped[2] - color[2]) ** 2
                 )
-            if error < best_error:
+            if overlap > best_overlap or (
+                overlap == best_overlap and error < best_error
+            ):
+                best_overlap = overlap
                 best_error = error
                 best_palette = palette_index
                 best_indices = indices
