@@ -316,6 +316,8 @@ class ImportMap:
         self._change_allowed_banks: dict[int, range] = {}
         self._replace_plan_units: list[ReplaceUnit] | None = None
         self._replace_plan_freed: set[int] | None = None
+        self._replace_alias_targets: dict[int, int] = {}
+        self._replace_alias_units: dict[int, ReplaceUnit] = {}
         self._replace_snapshots: dict[int, list[TileRef]] = {}
         self._replace_attribute_snapshots: dict[int, bytes] = {}
         self._replace_recycle_pools: dict[str, list[int]] = {
@@ -1543,8 +1545,13 @@ class ImportMap:
         )
 
     def _assign_replace_slots(
-        self, units: list[ReplaceUnit], freed_ids: set[int]
+        self,
+        units: list[ReplaceUnit],
+        freed_ids: set[int],
+        remaps: list[Change] | None = None,
     ) -> None:
+        self._replace_alias_targets = {}
+        self._replace_alias_units = {}
         self.result.replace_units = len(units)
         self.result.primary_free_tiles = self.tilesets.primary.free_tile_slots()
         self.result.secondary_free_tiles = self.tilesets.secondary.free_tile_slots()
@@ -1614,6 +1621,45 @@ class ImportMap:
                 candidate.target_kind = kind
                 assigned_units.add(id(candidate))
                 reserved_units[kind].append(candidate)
+                free_slots[kind].remove(metatile_id)
+
+        # Every remaining freed slot still has a real substitute:
+        #   * the replacement unit that now covers its old cells, even if that
+        #     unit was already assigned to another freed slot; or
+        #   * an existing metatile that the old cells were remapped to.
+        # Alias the freed slot to that final content instead of giving it
+        # unrelated excess content in pass two.
+        remap_counts: dict[int, Counter[int]] = {}
+        if remaps:
+            for change in remaps:
+                target = change.remap_target_id
+                if target is None:
+                    continue
+                remap_counts.setdefault(change.original_id, Counter())[target] += 1
+        for kind in ("primary", "secondary"):
+            for metatile_id in list(free_slots[kind]):
+                candidates = [
+                    unit
+                    for unit in units
+                    if unit_old_counts[id(unit)].get(metatile_id, 0) > 0
+                ]
+                if candidates:
+                    candidate = max(
+                        candidates,
+                        key=lambda unit: (
+                            unit_old_counts[id(unit)][metatile_id],
+                            len(unit.changes),
+                            -min(change.index for change in unit.changes),
+                        ),
+                    )
+                    self._replace_alias_units[metatile_id] = candidate
+                    free_slots[kind].remove(metatile_id)
+                    continue
+                counts = remap_counts.get(metatile_id)
+                if not counts:
+                    continue
+                target = max(counts.items(), key=lambda item: (item[1], -item[0]))[0]
+                self._replace_alias_targets[metatile_id] = target
                 free_slots[kind].remove(metatile_id)
 
         # Second pass: fill the remaining freed slots. Prefer content from the
@@ -2138,21 +2184,40 @@ class ImportMap:
         return owner.entries_for_layer(metatile, layer)
 
     def _remap_static_layer_sequences(
-        self, units: list[ReplaceUnit], assigned_slots: set[int]
+        self, units: list[ReplaceUnit], assigned_slots: set[int], working: list[int]
     ) -> int:
         """Carries unchanged static art over to its replacement tiles.
 
-        A metatile such as 0x048 still has the old grass floor at the bottom
-        while its slot was not replaced. If the floor metatile now uses new
-        tiles, those unchanged metatiles must follow the new tiles/palettes or
-        they render the old pattern with the rewritten palette.
+        For every metatile that was not itself rewritten, find the replaced
+        source metatile it most closely matches positionally, and apply that
+        source's old->new entry substitutions. Old tiles that are still used
+        by the final map are left alone.
         """
         entries_per = self.tilesets.entries_per_metatile
         animated = self.tilesets.animated_tile_indices()
-        mappings: dict[
-            tuple[int, int, tuple[int, int, bool, bool]],
-            tuple[int, int, bool, bool],
-        ] = {}
+        mask = self.project.settings.metatile_id_mask
+        active_keys: set[tuple[int, int, bool, bool]] = set()
+        active_ids = {
+            word & mask for word in working if (word & mask) in assigned_slots
+        }
+        for metatile_id in active_ids:
+            try:
+                metatile = self.tilesets.metatile(metatile_id)
+            except MapEditorError:
+                continue
+            owner = self.tilesets.metatile_owner(metatile_id)
+            for layer in range(3):
+                for entry in owner.entries_for_layer(metatile, layer):
+                    if entry is not None and entry.tile_index != 0:
+                        active_keys.add(self._entry_key(entry))
+
+        sources: list[
+            tuple[
+                int,
+                dict[tuple[int, int], tuple[int, int, bool, bool]],
+                dict[tuple[int, int, bool, bool], Counter[tuple[int, int, bool, bool]]],
+            ]
+        ] = []
         for unit in units:
             if (
                 unit.duplicate
@@ -2162,7 +2227,7 @@ class ImportMap:
             ):
                 continue
             new_entries = unit.resolved_entries
-            for source_id in unit.source_ids:
+            for source_id in sorted(unit.source_ids):
                 if source_id not in assigned_slots:
                     # The source metatile was kept (for example because a
                     # remapped cell still uses it). Its old entries must stay.
@@ -2170,23 +2235,12 @@ class ImportMap:
                 old_entries = self._replace_snapshots.get(source_id)
                 if old_entries is None:
                     continue
-                old_layers = {
-                    layer
-                    for layer in range(3)
-                    if any(
-                        entry is not None and entry.tile_index != 0
-                        for entry in self._layer_entries(old_entries, layer)
-                    )
-                }
-                new_layers = {
-                    layer
-                    for layer in range(3)
-                    if any(
-                        entry is not None and entry.tile_index != 0
-                        for entry in self._layer_entries(new_entries, layer)
-                    )
-                }
-                for layer in old_layers & new_layers:
+                old_pos: dict[tuple[int, int], tuple[int, int, bool, bool]] = {}
+                remap: dict[
+                    tuple[int, int, bool, bool],
+                    Counter[tuple[int, int, bool, bool]],
+                ] = {}
+                for layer in range(3):
                     old_layer = self._layer_entries(old_entries, layer)
                     new_layer = self._layer_entries(new_entries, layer)
                     for subtile in range(4):
@@ -2205,6 +2259,7 @@ class ImportMap:
                             continue
                         old_key = self._entry_key(old_entry)
                         new_key = self._entry_key(new_entry)
+                        old_pos[(layer, subtile)] = old_key
                         if old_key == new_key:
                             continue
                         if (
@@ -2213,9 +2268,12 @@ class ImportMap:
                             or old_entry.tile_index in self._replace_tile_writes
                         ):
                             continue
-                        key = (layer, subtile, old_key)
-                        mappings.setdefault(key, new_key)
-        if not mappings:
+                        if old_key in active_keys:
+                            continue
+                        remap.setdefault(old_key, Counter())[new_key] += 1
+                if remap:
+                    sources.append((source_id, old_pos, remap))
+        if not sources:
             return 0
 
         changed_metatiles = 0
@@ -2225,24 +2283,58 @@ class ImportMap:
                 metatile_id = base + local
                 if metatile_id in assigned_slots:
                     continue
-                changed = False
-                for (layer, subtile, old_key), new_key in mappings.items():
+                target_entries: dict[
+                    tuple[int, int], tuple[int, int, bool, bool]
+                ] = {}
+                for layer in range(3):
                     layer_entries = tileset.entries_for_layer(metatile, layer)
-                    if subtile >= len(layer_entries):
-                        continue
-                    entry = layer_entries[subtile]
-                    if entry is None or self._entry_key(entry) != old_key:
-                        continue
-                    layer_entries[subtile] = TileRef(
-                        new_key[0], new_key[1], new_key[2], new_key[3]
+                    for subtile in range(min(4, len(layer_entries))):
+                        entry = layer_entries[subtile]
+                        if entry is None or entry.tile_index == 0:
+                            continue
+                        target_entries[(layer, subtile)] = self._entry_key(entry)
+                if not target_entries:
+                    continue
+                best_remap = None
+                best_score = None
+                for source_id, old_pos, remap in sources:
+                    score = sum(
+                        1
+                        for pos, key in target_entries.items()
+                        if old_pos.get(pos) == key
                     )
-                    if entries_per == 12:
-                        metatile[layer * 4 : (layer + 1) * 4] = layer_entries
-                    elif layer == 0:
-                        metatile[0:4] = layer_entries
-                    elif layer == 2:
-                        metatile[4:8] = layer_entries
-                    changed = True
+                    if score == 0:
+                        continue
+                    if not any(key in remap for key in target_entries.values()):
+                        continue
+                    rank = (score, len(remap), -source_id)
+                    if best_score is None or rank > best_score:
+                        best_score = rank
+                        best_remap = remap
+                if best_remap is None:
+                    continue
+                changed = False
+                for layer in range(3):
+                    layer_entries = tileset.entries_for_layer(metatile, layer)
+                    for subtile in range(min(4, len(layer_entries))):
+                        entry = layer_entries[subtile]
+                        if entry is None or entry.tile_index == 0:
+                            continue
+                        counts = best_remap.get(self._entry_key(entry))
+                        if not counts:
+                            continue
+                        new_key = max(
+                            counts.items(), key=lambda item: (item[1], item[0])
+                        )[0]
+                        layer_entries[subtile] = TileRef(*new_key)
+                        changed = True
+                    if changed:
+                        if entries_per == 12:
+                            metatile[layer * 4 : (layer + 1) * 4] = layer_entries
+                        elif layer == 0:
+                            metatile[0:4] = layer_entries
+                        elif layer == 2:
+                            metatile[4:8] = layer_entries
                 if changed:
                     tileset.dirty_metadata = True
                     changed_metatiles += 1
@@ -2293,7 +2385,7 @@ class ImportMap:
                 return
             freed_ids = self._replace_freed_ids(groups, remaps)
             self._replace_plan_freed = freed_ids
-            self._assign_replace_slots(units, freed_ids)
+            self._assign_replace_slots(units, freed_ids, remaps)
             self._replace_plan_units = units
         else:
             freed_ids = self._replace_plan_freed or set()
@@ -2355,9 +2447,13 @@ class ImportMap:
         # tile-level replacement possible without growing the primary pool.
         # Freed leftovers whose art is still used outside this layout must stay
         # intact; the rest can remain empty for future additions.
+        alias_targets = self._replace_alias_targets
+        alias_units = self._replace_alias_units
         assigned_slots = {
             unit.assigned_id for unit in units if unit.assigned_id is not None
         }
+        assigned_slots |= set(alias_targets)
+        assigned_slots |= set(alias_units)
         empty_slots: set[int] = set()
         external_incomplete: set[int] = set()
         external_usage: dict[int, int] = {}
@@ -2389,6 +2485,7 @@ class ImportMap:
                     "not every layout using this tileset pair could be read."
                 )
         slots_to_clear = set(assigned_slots) | empty_slots
+        written_slots = set(assigned_slots)
         for metatile_id in slots_to_clear:
             owner = self.tilesets.metatile_owner(metatile_id)
             local = metatile_id - owner.global_metatile_base
@@ -2397,11 +2494,20 @@ class ImportMap:
             ]
             owner.attributes[local] = bytes(owner.attribute_size)
             owner.dirty_metadata = True
+        # Slots assigned to replacement units are now live targets. Reserve
+        # them so later allocations for excess content cannot pick the same
+        # slot and silently overwrite one of the replacement metatiles.
+        for metatile_id in assigned_slots:
+            owner = self.tilesets.metatile_owner(metatile_id)
+            local = metatile_id - owner.global_metatile_base
+            owner._reserved_metatiles.add(local)
         self.project.invalidate_tile_usage()
         self.tilesets.invalidate_signature_index()
+        unit_final_ids: dict[int, int] = {}
 
         def write_assigned_unit(unit: ReplaceUnit, scope: str) -> None:
             assert unit.assigned_id is not None
+            unit_final_ids[id(unit)] = unit.assigned_id
             owner = self.tilesets.metatile_owner(unit.assigned_id)
             if unit.duplicate and unit.resolved_entries is not None:
                 entries = list(unit.resolved_entries)
@@ -2448,6 +2554,8 @@ class ImportMap:
                     prefer_unused=self.reuse_unused_metatiles,
                 )
                 self.result.added_metatiles += 1
+            unit_final_ids[id(unit)] = new_id
+            written_slots.add(new_id)
             for member in unit.changes:
                 working[member.index] = self._set_metatile_id(
                     self.project, working[member.index], new_id
@@ -2527,6 +2635,8 @@ class ImportMap:
         }
         for metatile_id in primary_slots:
             if metatile_id in successful_slots:
+                continue
+            if metatile_id in alias_targets or metatile_id in alias_units:
                 continue
             if self.reuse_unused_metatiles:
                 if metatile_id in empty_slots:
@@ -2627,8 +2737,39 @@ class ImportMap:
                 append_unit(unit)
             handled.add(id(unit))
 
-        self._remap_static_layer_sequences(units, assigned_slots)
+        self._remap_static_layer_sequences(units, written_slots, working)
         self._apply_replace_tile_palettes()
+
+        resolved_alias_targets = dict(alias_targets)
+        for alias_id, unit in alias_units.items():
+            final_id = unit_final_ids.get(id(unit))
+            if final_id is not None:
+                resolved_alias_targets[alias_id] = final_id
+        for alias_id, target_id in resolved_alias_targets.items():
+            if alias_id == target_id:
+                continue
+            alias_owner = self.tilesets.metatile_owner(alias_id)
+            alias_local = alias_id - alias_owner.global_metatile_base
+            try:
+                target_metatile = self.tilesets.metatile(target_id)
+                target_attribute = self.tilesets.attribute(target_id)
+            except MapEditorError:
+                continue
+            if alias_owner.kind == "primary" and any(
+                entry.tile_index >= self.project.settings.num_tiles_in_primary
+                for entry in target_metatile
+            ):
+                continue
+            alias_owner.metatiles[alias_local] = list(target_metatile)
+            alias_owner.attributes[alias_local] = target_attribute[
+                : alias_owner.attribute_size
+            ].ljust(alias_owner.attribute_size, b"\0")
+            alias_owner.dirty_metadata = True
+            self.result.replaced_metatiles += 1
+        if resolved_alias_targets:
+            for tileset in (self.tilesets.primary, self.tilesets.secondary):
+                tileset.invalidate_caches()
+            self.tilesets.invalidate_signature_index()
 
         if self._replace_tile_writes:
             primary_replaced = sum(
@@ -4130,7 +4271,7 @@ class ImportMap:
         freed_ids = self._replace_freed_ids(groups, remaps)
         self._replace_plan_units = units
         self._replace_plan_freed = freed_ids
-        self._assign_replace_slots(units, freed_ids)
+        self._assign_replace_slots(units, freed_ids, remaps)
         for unit in units:
             if unit.assigned_id is not None:
                 owner = self.tilesets.metatile_owner(unit.assigned_id)
@@ -4449,6 +4590,10 @@ class ImportMap:
             ignored = 0
             for color, count in new_usage.get(bank, Counter()).items():
                 if color in existing:
+                    # Existing palette colours still take part in the global
+                    # usage comparison; otherwise a heavily used old colour
+                    # can be dropped just because it did not need adding.
+                    desired[color] = count
                     continue
                 if (
                     self.palette_min_share > 0

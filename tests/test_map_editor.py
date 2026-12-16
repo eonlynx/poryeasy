@@ -1698,7 +1698,7 @@ class SyntheticTripleLayerTests(unittest.TestCase):
             self.assertEqual(after[12:24], before[12:24])
             self.assertEqual(border.read_bytes(), struct.pack("<4H", 1, 1, 1, 1))
 
-    def test_replace_leaves_extra_freed_slot_empty_by_default(self) -> None:
+    def test_replace_aliases_extra_freed_slot_to_its_substitute(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ptmap-replace-empty-") as temp:
             project = Path(temp) / "project"
             make_synthetic_triple_project(project)
@@ -1709,9 +1709,9 @@ class SyntheticTripleLayerTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
 
             # Metatiles 1 and 2 are each used exactly once. Painting both
-            # cells with the same new pattern builds one replacement unit,
-            # leaving the other freed slot with nothing to put in it. Paint
-            # all layers so upper layers cannot hide the edit.
+            # cells with the same new pattern builds one replacement unit;
+            # the other freed slot still gets that same substitute content
+            # instead of an unrelated unit or staying empty.
             for name in ("bottom", "middle", "top"):
                 layer_path = export_dir / f"{name}.png"
                 with Image.open(layer_path) as opened:
@@ -1737,9 +1737,9 @@ class SyntheticTripleLayerTests(unittest.TestCase):
                 project=project,
             )
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-            self.assertRegex(result.stdout, r"empty freed slots:\s+1")
+            self.assertNotIn("empty freed slots:", result.stdout)
             words = read_u16(project / "data/tilesets/primary/test_primary/metatiles.bin")
-            self.assertEqual(words[24:36], [0] * 12)
+            self.assertEqual(words[24:36], words[12:24])
             blocks = read_u16(project / "data/layouts/Test/map.bin")
             self.assertEqual(blocks[1 * 4 + 1] & 0x3FF, 1)
             self.assertEqual(blocks[0 * 4 + 1] & 0x3FF, 1)

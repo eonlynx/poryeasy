@@ -79,59 +79,15 @@ def _representatives(desired: Counter[RGB], limit: int) -> list[RGB]:
 
 
 def _representatives_by_usage(usage: Counter[RGB], limit: int) -> list[RGB]:
-    """Keeps every hue family and spends the rest proportionally to pixel usage."""
+    """Picks the most used colours by total map + edit pixel usage."""
     if not usage:
         return []
-    by_family: dict[int, list[tuple[RGB, int]]] = {}
-    family_usage: Counter[int] = Counter()
-    for color, count in usage.items():
-        family = _hue_family(color)
-        by_family.setdefault(family, []).append((color, count))
-        family_usage[family] += count
-    families = sorted(
-        family_usage,
-        key=lambda family: (-family_usage[family], family),
-    )[:limit]
-    selected: list[RGB] = []
-    family_selected: Counter[int] = Counter()
-    for family in families:
-        entries = sorted(by_family[family], key=lambda item: (-item[1], item[0]))
-        selected.append(entries[0][0])
-        family_selected[family] += 1
-
-    remaining = limit - len(selected)
-    if remaining > 0:
-        total = sum(family_usage[family] for family in families) or 1
-        quotas = {
-            family: family_usage[family] * remaining / total for family in families
-        }
-        extras = {family: int(quotas[family]) for family in families}
-        assigned = sum(extras.values())
-        for family in sorted(
-            families,
-            key=lambda family: (-(quotas[family] - extras[family]), family),
-        ):
-            if assigned >= remaining:
-                break
-            extras[family] += 1
-            assigned += 1
-        for family in families:
-            wanted = 1 + extras.get(family, 0)
-            entries = sorted(by_family[family], key=lambda item: (-item[1], item[0]))
-            for color, _count in entries:
-                if family_selected[family] >= wanted:
-                    break
-                if color in selected:
-                    continue
-                selected.append(color)
-                family_selected[family] += 1
-
-    for color, _count in usage.most_common():
-        if len(selected) >= limit:
-            break
-        if color not in selected:
-            selected.append(color)
-    return selected[:limit]
+    return [
+        color
+        for color, _count in sorted(
+            usage.items(), key=lambda item: (-item[1], item[0])
+        )[:limit]
+    ]
 
 
 def build_index_remap(old_palette: list[RGB], new_palette: list[RGB]) -> dict[int, int]:
@@ -188,18 +144,65 @@ def plan_bank_colors(
                 break
             if color not in selected:
                 selected.append(color)
+        # A genuinely new hue family is added even if its usage is small,
+        # but if the family already exists in the palette the new colour
+        # must compete using the global usage counts like every other colour.
+        existing_families = {_hue_family(color) for color in existing}
+        for color, _count in sorted(
+            desired.items(), key=lambda item: (-item[1], item[0])
+        ):
+            if color in exact or color in selected:
+                continue
+            if _hue_family(color) in existing_families:
+                continue
+            if len(selected) < PALETTE_SLOTS:
+                selected.append(color)
+                continue
+            replace_index = min(
+                range(len(selected)),
+                key=lambda index: (combined.get(selected[index], 0), selected[index]),
+            )
+            selected[replace_index] = color
         while len(selected) < PALETTE_SLOTS:
             selected.append(selected[-1] if selected else palette[1])
-        new_palette = [palette[0], *selected[:PALETTE_SLOTS]]
+
+        # Keep colours that already lived in the palette at their original
+        # slots. This avoids needlessly reordering palette indices (which
+        # would recolour every tile referencing those slots).
+        new_palette = list(palette)
+        color_to_slot: dict[RGB, int] = {}
+        for slot in range(1, 16):
+            color = palette[slot]
+            if color in selected and color not in color_to_slot:
+                color_to_slot[color] = slot
+        kept_slots = set(color_to_slot.values())
+        new_colors = [color for color in selected if color not in color_to_slot]
+        free_slots = [slot for slot in range(1, 16) if slot not in kept_slots]
+        free_slots.sort(
+            key=lambda slot: (
+                old_usage.get(palette[slot], 0),
+                usage[slot],
+                slot,
+            )
+        )
+        for color in new_colors:
+            if not free_slots:
+                break
+            slot = free_slots.pop(0)
+            new_palette[slot] = color
+            color_to_slot[color] = slot
+
         replaced_slots = [
             slot for slot in range(1, 16) if new_palette[slot] != palette[slot]
         ]
+        selected_final = new_palette[1:16]
+        selected_set = set(selected_final)
         substitutions: list[tuple[RGB, RGB]] = []
         for color in desired:
-            if color in selected:
+            if color in selected_set:
                 continue
             nearest = min(
-                selected,
+                selected_final,
                 key=lambda candidate: _distance(color, candidate),
             )
             substitutions.append((color, nearest))
