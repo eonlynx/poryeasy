@@ -1133,7 +1133,11 @@ class TilesetPair:
         )
 
         result = self._find_existing_tile(
-            pattern, allowed_tiles, preferred_tile, tolerance=tolerance
+            pattern,
+            allowed_tiles,
+            preferred_tile,
+            tolerance=tolerance,
+            allow_fuzzy=not exact,
         )
         if result is not None:
             tile_index, hflip, vflip = result
@@ -1153,12 +1157,17 @@ class TilesetPair:
         preferred_tile: int | None,
         *,
         tolerance: int | None = None,
+        allow_fuzzy: bool = True,
     ) -> tuple[int, bool, bool] | None:
         self.last_match_was_fuzzy = False
         self.last_match_difference = 0
         effective_tolerance = (
             self.tile_match_tolerance if tolerance is None else max(0, tolerance)
         )
+        if not allow_fuzzy:
+            # Exact palette patterns must never be approximated by a nearby
+            # (possibly flipped) tile: that silently drops deliberate pixels.
+            effective_tolerance = 0
         candidates: list[tuple[int, bool, bool]] = []
         for tileset in (self.primary, self.secondary):
             for global_index, hflip, vflip in tileset._build_tile_matcher().get(

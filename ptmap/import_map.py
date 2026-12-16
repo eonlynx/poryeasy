@@ -1008,7 +1008,11 @@ class ImportMap:
             if self.scope != "primary":
                 allowed = range(self.importer.project.settings.num_tiles_total)
             found = pair._find_existing_tile(
-                need.pattern, allowed, preferred_tile, tolerance=tolerance
+                need.pattern,
+                allowed,
+                preferred_tile,
+                tolerance=tolerance,
+                allow_fuzzy=not need.exact,
             )
             if found is not None:
                 tile_index = found[0]
@@ -1898,7 +1902,14 @@ class ImportMap:
                     self.tile_tolerance, importer.tiny_edit_pixels
                 )
 
-        def get(self, pattern: bytes, palette: int, patch: bytes) -> TileRef:
+        def get(
+            self,
+            pattern: bytes,
+            palette: int,
+            patch: bytes,
+            *,
+            allow_fuzzy: bool = True,
+        ) -> TileRef:
             importer = self.importer
             if not any(pattern):
                 if any(patch[index + 3] for index in range(0, len(patch), 4)):
@@ -1912,7 +1923,7 @@ class ImportMap:
                 self.scope,
                 self.preferred_tiles,
                 self.used_tiles,
-                self.tile_tolerance,
+                self.tile_tolerance if allow_fuzzy else 0,
             )
             if found is not None:
                 tile_index, hflip, vflip = found
@@ -2155,7 +2166,9 @@ class ImportMap:
                 )
                 if not exact:
                     substitutions += 1
-                entry = allocator.get(pattern, palette, patch)
+                entry = allocator.get(
+                    pattern, palette, patch, allow_fuzzy=not exact
+                )
                 if self.tilesets.last_match_was_fuzzy:
                     fuzzy_count += 1
                 if (

@@ -1135,7 +1135,7 @@ class SyntheticTripleLayerTests(unittest.TestCase):
             bottom = export_dir / "bottom.png"
             with Image.open(bottom) as opened:
                 image = opened.convert("RGBA")
-            image.putpixel((16, 0), (0, 255, 0, 255))
+            image.putpixel((16, 0), (0, 254, 0, 255))
             image.save(bottom, format="PNG")
             result = run_tool(
                 "import",
@@ -1164,7 +1164,7 @@ class SyntheticTripleLayerTests(unittest.TestCase):
             bottom = export_dir / "bottom.png"
             with Image.open(bottom) as opened:
                 image = opened.convert("RGBA")
-            image.putpixel((16, 0), (0, 255, 0, 255))
+            image.putpixel((16, 0), (0, 254, 0, 255))
             image.save(bottom, format="PNG")
             result = run_tool(
                 "import",
@@ -1198,8 +1198,8 @@ class SyntheticTripleLayerTests(unittest.TestCase):
                 bottom = export_dir / "bottom.png"
                 with Image.open(bottom) as opened:
                     image = opened.convert("RGBA")
-                image.putpixel((16, 0), (0, 255, 0, 255))
-                image.putpixel((17, 0), (0, 255, 0, 255))
+                image.putpixel((16, 0), (0, 254, 0, 255))
+                image.putpixel((17, 0), (0, 254, 0, 255))
                 image.save(bottom, format="PNG")
                 return run_tool(
                     "import",
@@ -1223,6 +1223,45 @@ class SyntheticTripleLayerTests(unittest.TestCase):
         self.assertEqual(disabled.returncode, 0, disabled.stderr + disabled.stdout)
         self.assertRegex(disabled.stdout, r"added tiles:\s+[1-9]")
         self.assertNotIn("reused near tiles:", disabled.stdout)
+
+    def test_exact_tiny_edit_keeps_pixel_instead_of_fuzzy_tile(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ptmap-exact-tiny-") as temp:
+            project = Path(temp) / "project"
+            make_synthetic_triple_project(project)
+            export_dir = Path(temp) / "export"
+            result = run_tool(
+                "export", "TestMap", "--output", str(export_dir), project=project
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            bottom = export_dir / "bottom.png"
+            with Image.open(bottom) as opened:
+                image = opened.convert("RGBA")
+            image.putpixel((16, 0), (0, 255, 0, 255))
+            image.save(bottom, format="PNG")
+            result = run_tool(
+                "import",
+                "TestMap",
+                "--input",
+                str(export_dir),
+                "--on-new",
+                "replace",
+                "--on-remove",
+                "keep",
+                "--tile-match-tolerance",
+                "4",
+                project=project,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertRegex(result.stdout, r"added tiles:\s+[1-9]")
+            self.assertNotIn("reused near tiles:", result.stdout)
+            verify_dir = Path(temp) / "verify"
+            result = run_tool(
+                "export", "TestMap", "--output", str(verify_dir), project=project
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            with Image.open(verify_dir / "bottom.png") as opened:
+                exported = opened.convert("RGBA")
+            self.assertEqual(exported.getpixel((16, 0)), (0, 255, 0, 255))
 
     def test_tiny_off_palette_pixel_ignores_quantize_error(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ptmap-fuzzy-colour-") as temp:
