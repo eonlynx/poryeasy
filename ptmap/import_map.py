@@ -27,6 +27,7 @@ from PIL import Image
 from .animation_sheet import (
     animated_state_signature_index,
     apply_animation_sheet,
+    duplicate_door_entries_for_tilesets,
     sheet_cell_index,
 )
 from .animations import scan_animation_catalog
@@ -3255,6 +3256,7 @@ class ImportMap:
                         self.project.root / "src" / "data" / "tilesets" / "graphics.h",
                         self.project.root / "src" / "data" / "tilesets" / "metatiles.h",
                         self.project.root / "src" / "data" / "tilesets" / "headers.h",
+                        self.project.root / "src" / "field_door.c",
                     ]
                 )
                 if self.shift_events and (self.dx or self.dy):
@@ -3282,6 +3284,10 @@ class ImportMap:
 
             if needs_variants:
                 resized_width, resized_height = self.layout.width, self.layout.height
+                variant_base_names = {
+                    "primary": self.tilesets.primary.name,
+                    "secondary": self.tilesets.secondary.name,
+                }
                 variant_result = create_layout_variants(
                     self.project,
                     self.tilesets,
@@ -3301,6 +3307,20 @@ class ImportMap:
                         width=resized_width,
                         height=resized_height,
                     )
+                    door_path = duplicate_door_entries_for_tilesets(
+                        self.project,
+                        {
+                            variant_base_names[kind]: name
+                            for kind, name in variant_result.names.items()
+                            if kind in variant_base_names
+                        },
+                    )
+                    if door_path is not None:
+                        self.result.written.append(door_path)
+                        self.result.warnings.append(
+                            "Mirrored DoorGraphics entries for the new tileset "
+                            "variant so inherited doors still animate."
+                        )
                     self.result.warnings.extend(variant_result.warnings)
                     self.result.written.extend(variant_result.written)
 

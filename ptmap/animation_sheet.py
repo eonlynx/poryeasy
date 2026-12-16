@@ -387,6 +387,74 @@ def _metatile_for_animation(pair: TilesetPair, definition: TilesetAnimationDef):
     return None
 
 
+def duplicate_door_entries_for_tilesets(
+    project: Project, replacements: dict[str, str]
+) -> Path | None:
+    """Mirrors DoorGraphics entries for variant tilesets.
+
+    The engine matches a door by metatile number and the active layout's
+    primary/secondary tileset pointer. When a layout moves to a tileset
+    variant, it still needs the inherited door animations, but maps on the
+    base tileset must keep their original entries too.
+    """
+    if not replacements:
+        return None
+    source = project.root / "src" / "field_door.c"
+    if not source.is_file():
+        return None
+    text = source.read_text(encoding="utf-8", errors="replace")
+    table = re.search(
+        r"(static const struct DoorGraphics sDoorAnimGraphicsTable\[\] =\s*\{)"
+        r"(.*?)(\n\s*\{\},\n\};)",
+        text,
+        re.DOTALL,
+    )
+    if table is None:
+        return None
+    body = table.group(2)
+    entry_re = re.compile(
+        r"    \{\n        \.metatileNum = .*?\n    \},", re.DOTALL
+    )
+    matches = list(entry_re.finditer(body))
+    if not matches:
+        return None
+    keys: set[tuple[str, str]] = set()
+    parsed: list[tuple[re.Match[str], str, str]] = []
+    for match in matches:
+        block = match.group(0)
+        label_match = re.search(r"\.metatileNum = ([^,\n]+)", block)
+        tileset_match = re.search(r"\.tileset = &([A-Za-z0-9_]+)", block)
+        if label_match is None or tileset_match is None:
+            continue
+        label = label_match.group(1)
+        tileset = tileset_match.group(1)
+        keys.add((label, tileset))
+        parsed.append((match, label, tileset))
+    insertions: list[tuple[int, str]] = []
+    for match, label, tileset in parsed:
+        variant = replacements.get(tileset)
+        if variant is None or (label, variant) in keys:
+            continue
+        block = match.group(0)
+        variant_block = block.replace(
+            f".tileset = &{tileset},", f".tileset = &{variant},", 1
+        )
+        if variant_block == block:
+            continue
+        insertions.append((match.end(), variant_block))
+        keys.add((label, variant))
+    if not insertions:
+        return None
+    new_body = body
+    for position, variant_block in sorted(insertions, reverse=True):
+        new_body = (
+            new_body[:position] + "\n" + variant_block + new_body[position:]
+        )
+    updated = text[: table.start(2)] + new_body + text[table.end(2) :]
+    write_text_atomic(source, updated)
+    return source
+
+
 def _apply_new_door_plan(
     project: Project,
     pair: TilesetPair,

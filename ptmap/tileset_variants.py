@@ -48,6 +48,22 @@ def _camel(value: str) -> str:
     return "".join(part[:1].upper() + part[1:] for part in parts) or "Variant"
 
 
+def _variant_suffix(project: Project, layout, target: Target) -> str:
+    """Names a variant after its layout when several maps share it."""
+    try:
+        shared = len(project.maps_using_layout(layout.id)) > 1
+    except MapEditorError:
+        shared = False
+    if shared:
+        name = layout.name
+        if name.endswith("_Layout"):
+            name = name[: -len("_Layout")]
+        if name:
+            return _camel(name)
+        return _camel(layout.id.removeprefix("LAYOUT_"))
+    return _camel(target.display_name)
+
+
 def _tile_owner_local(entry: TileRef, tileset: Tileset, total_count: int) -> int | None:
     local = entry.tile_index - tileset.global_tile_base
     if 0 <= local < total_count:
@@ -281,7 +297,7 @@ def preview_layout_variants(
 ) -> dict[str, Tileset]:
     """Builds in-memory variants for validation without touching the project."""
     previews: dict[str, Tileset] = {}
-    suffix = _camel(target.display_name)
+    suffix = _variant_suffix(project, layout, target)
     force_kinds = force_kinds or set()
     for tileset, kind in ((pair.primary, "primary"), (pair.secondary, "secondary")):
         forced = kind in force_kinds
@@ -435,7 +451,7 @@ def create_layout_variants(
     force_kinds: set[str] | None = None,
 ) -> VariantResult:
     result = VariantResult()
-    suffix = _camel(target.display_name)
+    suffix = _variant_suffix(project, layout, target)
     new_primary = layout.primary_tileset
     new_secondary = layout.secondary_tileset
     protected_by_kind: dict[str, set[int]] = {}

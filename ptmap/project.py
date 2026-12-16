@@ -1012,9 +1012,9 @@ class Project:
         relative = variant.directory.relative_to(self.root).as_posix()
         paths: list[Path] = []
         tilesets_h = self.root / "include" / "tilesets.h"
-        graphics_c = self.root / "src" / "graphics.c"
+        graphics_c = self.root / "src" / "data" / "tilesets" / "graphics.h"
         if not graphics_c.is_file():
-            graphics_c = self.root / "src" / "data" / "tilesets" / "graphics.h"
+            graphics_c = self.root / "src" / "graphics.c"
         metatiles_h = self.root / "src" / "data" / "tilesets" / "metatiles.h"
         headers_h = self.root / "src" / "data" / "tilesets" / "headers.h"
         for path in (tilesets_h, graphics_c, metatiles_h, headers_h):
