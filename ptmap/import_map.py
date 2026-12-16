@@ -129,6 +129,7 @@ class ReplaceUnit:
     duplicate: bool = False
     source_ids: set[int] = field(default_factory=set)
     resolved_entries: list[TileRef] | None = None
+    skip_static_remap: bool = False
 
 
 @dataclass
@@ -344,18 +345,42 @@ class ImportMap:
         self.dy = 0
         self.result = ImportResult()
         self._animated_signature_index: dict[tuple[bytes, bytes, bytes], list[int]] = {}
+        self._new_door_links: dict[int, int] = {}
 
     # Loading the edited images -----------------------------------------
 
     def _prepare_canvas(self, images: dict[str, Image.Image]) -> None:
         old_w, old_h = self.old_layout.width, self.old_layout.height
+        old_size_px = (old_w * METATILE_SIZE, old_h * METATILE_SIZE)
         sizes = {name: image.size for name, image in images.items()}
-        if len(set(sizes.values())) != 1:
-            detail = ", ".join(
-                f"{name}={size[0]}x{size[1]}" for name, size in sizes.items()
-            )
-            raise MapEditorError(f"Layer images have different sizes: {detail}")
-        width_px, height_px = next(iter(sizes.values()))
+        unique_sizes = set(sizes.values())
+        small_layers: list[str] = []
+        if len(unique_sizes) > 1:
+            new_sizes = unique_sizes - {old_size_px}
+            if len(new_sizes) != 1:
+                detail = ", ".join(
+                    f"{name}={size[0]}x{size[1]}" for name, size in sizes.items()
+                )
+                raise MapEditorError(f"Layer images have different sizes: {detail}")
+            width_px, height_px = next(iter(new_sizes))
+            for name, size in sizes.items():
+                if size == (width_px, height_px):
+                    continue
+                if size != old_size_px:
+                    detail = ", ".join(
+                        f"{name}={size[0]}x{size[1]}" for name, size in sizes.items()
+                    )
+                    raise MapEditorError(f"Layer images have different sizes: {detail}")
+                raw = images[name].tobytes()
+                if any(raw[index] for index in range(3, len(raw), 4)):
+                    raise MapEditorError(
+                        f"{name}.png is {size[0]}x{size[1]} (the old layout size) "
+                        f"but it is not an untouched transparent layer; all layers must "
+                        f"match the new canvas size {width_px}x{height_px}."
+                    )
+                small_layers.append(name)
+        else:
+            width_px, height_px = next(iter(unique_sizes))
         if width_px % METATILE_SIZE or height_px % METATILE_SIZE:
             raise MapEditorError(
                 f"Layer images must be multiples of {METATILE_SIZE}px; got "
@@ -402,6 +427,21 @@ class ImportMap:
             raise MapEditorError(
                 "The old map does not fit inside the new canvas. For cropping use "
                 "--allow-shrink and explicit --offset-x/--offset-y."
+            )
+
+        for name in small_layers:
+            old_image = images[name]
+            padded = Image.new(
+                "RGBA", (new_w * METATILE_SIZE, new_h * METATILE_SIZE), (0, 0, 0, 0)
+            )
+            padded.paste(
+                old_image, (dx * METATILE_SIZE, dy * METATILE_SIZE)
+            )
+            images[name] = padded
+            self.result.warnings.append(
+                f"{name}.png is {old_image.width}x{old_image.height} (the old layout "
+                f"size) and was padded as a transparent layer into the "
+                f"{new_w * METATILE_SIZE}x{new_h * METATILE_SIZE} canvas."
             )
 
         new_blocks: list[int] = []
@@ -600,6 +640,160 @@ class ImportMap:
 
         self.result.changes = len(changes)
         return changes
+
+    @staticmethod
+    def _cell_pixel_diff(first: bytes, second: bytes) -> int:
+        first = normalize_patch(first)
+        second = normalize_patch(second)
+        return sum(
+            1
+            for index in range(0, len(first), 4)
+            if first[index : index + 4] != second[index : index + 4]
+        )
+
+    def _existing_bottom_patch(self, x: int, y: int) -> bytes | None:
+        if x < 0 or y < 0 or x >= self.layout.width or y >= self.layout.height:
+            return None
+        index = y * self.layout.width + x
+        if index >= len(self.blocks):
+            return None
+        metatile_id = self.blocks[index] & self.project.settings.metatile_id_mask
+        try:
+            metatile = self.tilesets.metatile(metatile_id)
+        except MapEditorError:
+            return None
+        return normalize_patch(self.tilesets.render_layer_patch(metatile, 0))
+
+    def _link_new_doors(
+        self,
+        animation_result,
+        changes: list[Change],
+    ) -> None:
+        new_door_plans = animation_result.new_door_plans
+        if not new_door_plans or not changes:
+            return
+        # A static map cell never matches the door animation frame pixel-for-pixel
+        # (closed doors use the tileset's static art). Accept a reasonably close
+        # bottom-layer match, and verify the rest of the door parts by geometry.
+        tolerance = 128
+        changed_by_coord = {(change.x, change.y): change for change in changes}
+        used: set[int] = set()
+        for plan, door in new_door_plans:
+            parts = door.parts[0] * door.parts[1]
+            part_cells: list[list[bytes]] = []
+            for part in range(parts):
+                candidates_for_part: list[bytes] = []
+                if part < len(plan.base_cells) and plan.base_cells[part] is not None:
+                    candidates_for_part.append(normalize_patch(plan.base_cells[part]))
+                if part < len(plan.part_rows):
+                    for _frame_index, cell in plan.part_rows[part]:
+                        normalized = normalize_patch(cell)
+                        if normalized not in candidates_for_part:
+                            candidates_for_part.append(normalized)
+                part_cells.append(candidates_for_part)
+            anchor_part = next(
+                (
+                    index
+                    for index, (offset_x, offset_y) in enumerate(door.part_positions)
+                    if offset_x == 0 and offset_y == 0
+                ),
+                None,
+            )
+            if (
+                anchor_part is None
+                or anchor_part >= len(part_cells)
+                or not part_cells[anchor_part]
+            ):
+                continue
+
+            def part_diff(signature_bottom: bytes, part_index: int) -> int:
+                cells = part_cells[part_index]
+                if not cells:
+                    return 0
+                return min(
+                    self._cell_pixel_diff(signature_bottom, cell) for cell in cells
+                )
+
+            candidates = []
+            for change in changes:
+                if change.index in used or 0 not in change.changed_layers:
+                    continue
+                diff = part_diff(change.signature[0], anchor_part)
+                if diff <= tolerance:
+                    candidates.append((diff, change))
+            candidates.sort(key=lambda item: (item[0], item[1].index))
+            anchor_change = None
+            matched_changes: list[Change] = []
+            for _diff, candidate in candidates:
+                accepted = True
+                found = [candidate]
+                for part_index, (offset_x, offset_y) in enumerate(
+                    door.part_positions
+                ):
+                    if part_index == anchor_part:
+                        continue
+                    if part_index >= len(part_cells) or not part_cells[part_index]:
+                        continue
+                    other = changed_by_coord.get(
+                        (candidate.x + offset_x, candidate.y + offset_y)
+                    )
+                    if other is not None:
+                        if other.index in used or 0 not in other.changed_layers:
+                            accepted = False
+                            break
+                        bottom = other.signature[0]
+                        found_other = other
+                    else:
+                        bottom = self._existing_bottom_patch(
+                            candidate.x + offset_x, candidate.y + offset_y
+                        )
+                        if bottom is None:
+                            accepted = False
+                            break
+                        found_other = None
+                    if part_diff(bottom, part_index) > tolerance:
+                        accepted = False
+                        break
+                    if found_other is not None:
+                        found.append(found_other)
+                if accepted:
+                    anchor_change = candidate
+                    matched_changes = found
+                    break
+            if anchor_change is None:
+                self.result.warnings.append(
+                    f"New door '{plan.name}' was created, but no matching painted map "
+                    "cell was found; paint its metatile in the map to use it."
+                )
+                continue
+            used.update(change.index for change in matched_changes)
+            metatile = self.tilesets.metatile(door.metatile_id)
+            original_layers = {
+                layer: normalize_patch(
+                    self.tilesets.render_layer_patch(metatile, layer)
+                )
+                for layer in range(3)
+            }
+            anchor_change.original_id = door.metatile_id
+            anchor_change.original_layers = original_layers
+            anchor_change.changed_layers = tuple(
+                layer
+                for layer in range(3)
+                if anchor_change.signature[layer] != original_layers[layer]
+            )
+            anchor_change.animated_originals = []
+            self._new_door_links[anchor_change.index] = door.metatile_id
+            animation_result.extra_metatile_states.setdefault(
+                anchor_change.signature, []
+            ).append(door.metatile_id)
+            self._animated_signature_index.setdefault(
+                anchor_change.signature, []
+            ).append(door.metatile_id)
+            self.result.warnings.append(
+                f"New door '{plan.name}' metatile 0x{door.metatile_id:03X} linked to "
+                f"painted map cell {anchor_change.label}; the painted cell art will "
+                "become its static metatile art."
+            )
 
     # Analysis -----------------------------------------------------------
 
@@ -1219,11 +1413,18 @@ class ImportMap:
         old_ids: set[int] = set()
         for new_index, word in enumerate(self.blocks):
             old_index = self.old_index_by_new_index[new_index]
+            action = action_by_index.get(new_index)
             if old_index is None:
+                # New canvas cells can auto-remap to existing metatiles too.
+                # Those targets are still referenced and must never be treated
+                # as freed replace slots.
+                if action == "remap":
+                    target = remap_target_by_index.get(new_index)
+                    if target is not None:
+                        kept[target] = kept.get(target, 0) + 1
                 continue
             metatile_id = word & self.project.settings.metatile_id_mask
             old_ids.add(metatile_id)
-            action = action_by_index.get(new_index)
             if action == "remap":
                 target = remap_target_by_index.get(new_index)
                 if target is not None:
@@ -1259,10 +1460,28 @@ class ImportMap:
                 units[key] = unit
             unit.changes.extend(group.changes)
             unit.source_ids.add(group.original_id)
-        return sorted(
+        units_list = sorted(
             units.values(),
             key=lambda unit: (-len(unit.changes), min(c.index for c in unit.changes)),
         )
+        if self._new_door_links:
+            for unit in units_list:
+                forced_id = next(
+                    (
+                        self._new_door_links[change.index]
+                        for change in unit.changes
+                        if change.index in self._new_door_links
+                    ),
+                    None,
+                )
+                if forced_id is None:
+                    continue
+                owner = self.tilesets.metatile_owner(forced_id)
+                unit.assigned_id = forced_id
+                unit.target_kind = owner.kind
+                unit.attribute = self.tilesets.attribute(forced_id)
+                unit.skip_static_remap = True
+        return units_list
 
     def _old_tile_set(self, metatile_id: int) -> set[int]:
         metatile = self._replace_snapshots.get(metatile_id)
@@ -1347,6 +1566,13 @@ class ImportMap:
             free_slots[owner.kind].append(metatile_id)
         self.result.freed_primary = len(free_slots["primary"])
         self.result.freed_secondary = len(free_slots["secondary"])
+        assigned_ids = {
+            unit.assigned_id for unit in units if unit.assigned_id is not None
+        }
+        for kind in ("primary", "secondary"):
+            free_slots[kind] = [
+                mid for mid in free_slots[kind] if mid not in assigned_ids
+            ]
 
         old_usage: Counter[int] = Counter()
         for word in self.old_blocks:
@@ -1360,7 +1586,9 @@ class ImportMap:
             )
             for unit in units
         }
-        assigned_units: set[int] = set()
+        assigned_units: set[int] = {
+            id(unit) for unit in units if unit.assigned_id is not None
+        }
 
         # First pass: a freed old metatile is replaced by the new content that
         # came from its own cells, choosing the most-used such content.
@@ -1926,10 +2154,19 @@ class ImportMap:
             tuple[int, int, bool, bool],
         ] = {}
         for unit in units:
-            if unit.duplicate or not unit.changes or unit.resolved_entries is None:
+            if (
+                unit.duplicate
+                or not unit.changes
+                or unit.resolved_entries is None
+                or unit.skip_static_remap
+            ):
                 continue
             new_entries = unit.resolved_entries
             for source_id in unit.source_ids:
+                if source_id not in assigned_slots:
+                    # The source metatile was kept (for example because a
+                    # remapped cell still uses it). Its old entries must stay.
+                    continue
                 old_entries = self._replace_snapshots.get(source_id)
                 if old_entries is None:
                     continue
@@ -2698,15 +2935,32 @@ class ImportMap:
                     working[change.index] & self.project.settings.metatile_id_mask
                 )
                 metatile = self.tilesets.metatile(final_id)
+                mismatch = 0
                 for layer in range(3):
                     final_patch = normalize_patch(
                         self.tilesets.render_layer_patch(metatile, layer)
                     )
                     if final_patch != change.signature[layer]:
-                        raise MapEditorError(
-                            f"Internal validation failed while remapping {change.label}, layer "
-                            f"{LAYER_NAMES[layer]}. Nothing was written."
+                        mismatch += visualize_diff(
+                            final_patch, change.signature[layer]
                         )
+                if not mismatch:
+                    continue
+                if self.result.palette_changed or self.tilesets.palette_rewrites:
+                    self.result.warnings.append(
+                        f"{change.label} differs by {mismatch} pixel(s) after remapping "
+                        "because palette colours were rewritten."
+                    )
+                elif self.quantize == "nearest" or self.palette_mode == "nearest":
+                    self.result.warnings.append(
+                        f"{change.label} differs by {mismatch} pixel(s) after remapping "
+                        "because nearest palette quantisation was used."
+                    )
+                else:
+                    raise MapEditorError(
+                        f"Internal validation failed while remapping {change.label} "
+                        f"({mismatch} pixels differ across layers). Nothing was written."
+                    )
 
             for group in groups:
                 if group.action == "skip":
@@ -4318,6 +4572,8 @@ class ImportMap:
                 self._animated_signature_index.setdefault(signature, []).extend(ids)
 
         changes = self.load_changes()
+        if animation_result.new_door_plans:
+            self._link_new_doors(animation_result, changes)
         if not changes:
             if not self.dry_run and (
                 animation_result.changed or self._metatiles_cleared

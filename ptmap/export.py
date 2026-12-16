@@ -92,7 +92,9 @@ def export_map(
     top.save(paths.top, format="PNG")
     preview.save(paths.preview, format="PNG")
 
-    animation_manifest, _ = export_animation_sheet(project, tilesets, blocks, directory)
+    animation_manifest, _ = export_animation_sheet(
+        project, tilesets, blocks, directory, layout=layout
+    )
     palette_manifest = export_palette_sheet(project, tilesets, directory)
 
     metadata = {

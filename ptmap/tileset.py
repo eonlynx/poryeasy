@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 import struct
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -518,11 +519,21 @@ class Tileset:
             )
 
         # Nearest palette/colour fallback. Pick the palette that minimises the
-        # total squared error over the unique colours in the patch.
-        best_palette = allowed_palettes[0]
+        # total squared error over the unique colours in the patch. If the
+        # caller requested a preferred palette, stay within that palette so the
+        # palette planner's rewritten colours are actually used.
+        if (
+            preferred_palette is not None
+            and preferred_palette in allowed_palettes
+        ):
+            candidate_palettes = [preferred_palette]
+        else:
+            candidate_palettes = list(allowed_palettes)
+        best_palette = candidate_palettes[0]
         best_indices: dict[tuple[int, int, int], int] = {}
         best_error = math.inf
-        for palette_index in allowed_palettes:
+        color_counts = Counter(opaque)
+        for palette_index in candidate_palettes:
             palette = (
                 palette_bank[palette_index]
                 if palette_index < len(palette_bank)
@@ -530,7 +541,7 @@ class Tileset:
             )
             indices: dict[tuple[int, int, int], int] = {}
             error = 0
-            for color in unique:
+            for color, pixel_count in color_counts.items():
                 nearest = min(
                     range(1, 16),
                     key=lambda slot: (
@@ -541,7 +552,7 @@ class Tileset:
                 )
                 mapped = palette[nearest]
                 indices[color] = nearest
-                error += (
+                error += pixel_count * (
                     (mapped[0] - color[0]) ** 2
                     + (mapped[1] - color[1]) ** 2
                     + (mapped[2] - color[2]) ** 2

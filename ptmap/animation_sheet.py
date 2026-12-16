@@ -36,7 +36,17 @@ CELL = METATILE_SIZE
 ANIMATION_SHEET_NAME = "animated_metatiles.png"
 ANIMATION_MANIFEST_NAME = "animated_metatiles.json"
 SHEET_FORMAT = "poryeasy-animated-metatiles"
-SHEET_VERSION = 1
+SHEET_VERSION = 2
+BASE_STATE_FIRST = True
+
+
+def _base_state_columns(manifest: dict) -> int:
+    """Number of leading reference columns (0 for legacy sheets, 1 now)."""
+    if manifest.get("base_state_first"):
+        return 1
+    if int(manifest.get("version", 1) or 1) >= 2:
+        return 1
+    return 0
 
 
 @dataclass
@@ -45,6 +55,7 @@ class NewDoorPlan:
     name: str
     part_rows: list[list[tuple[int, bytes]]]
     start_extra: int = 0
+    base_cells: list[bytes | None] = field(default_factory=list)
 
 
 @dataclass
@@ -56,6 +67,9 @@ class AnimationApplyResult:
     touched_tilesets: set[tuple[str, str]] = field(default_factory=set)
     extra_metatile_states: dict[tuple[bytes, bytes, bytes], list[int]] = field(
         default_factory=dict
+    )
+    new_door_plans: list[tuple[NewDoorPlan, DoorAnimationDef]] = field(
+        default_factory=list
     )
 
 
@@ -155,6 +169,7 @@ def animated_state_signature_index(
     except (OSError, json.JSONDecodeError):
         return {}
     catalog = scan_animation_catalog(project)
+    base_columns = _base_state_columns(manifest)
     index: dict[tuple[bytes, bytes, bytes], list[int]] = {}
     for row in manifest.get("rows", []):
         if row.get("kind") != "metatile":
@@ -174,7 +189,7 @@ def animated_state_signature_index(
         ]
         if not definitions:
             continue
-        states = int(row.get("states", 0))
+        states = max(0, int(row.get("states", 0)) - base_columns)
         for state in range(states):
             signature = _metatile_state_signature(
                 project, pair, metatile, definitions, state
@@ -201,6 +216,7 @@ def sheet_cell_index(directory: Path) -> dict[bytes, list[int]]:
         sheet = Image.open(sheet_path).convert("RGBA")
     except OSError:
         return {}
+    base_columns = _base_state_columns(manifest)
     index: dict[bytes, list[int]] = {}
     for row_index, row in enumerate(manifest.get("rows", [])):
         kind = row.get("kind")
@@ -212,13 +228,14 @@ def sheet_cell_index(directory: Path) -> dict[bytes, list[int]]:
             metatile_id = int(row["metatile_id"])
         except (KeyError, TypeError, ValueError):
             continue
-        states = int(row.get("states", 0))
+        states = max(0, int(row.get("states", 0)) - base_columns)
         for state in range(states):
+            column = state + base_columns
             cell = sheet.crop(
                 (
-                    state * CELL,
+                    column * CELL,
                     row_index * CELL,
-                    (state + 1) * CELL,
+                    (column + 1) * CELL,
                     (row_index + 1) * CELL,
                 )
             ).tobytes()
@@ -499,7 +516,7 @@ def _apply_new_door_plan(
     palette_declaration = (
         f"\nstatic const u8 {new_palettes_var}[] = {{"
         + ", ".join(str(value) for value in palette_values)
-        + "};"
+        + "};\n"
     )
     anchor = door_text.find("static const struct DoorGraphics sDoorAnimGraphicsTable")
     if anchor < 0:
@@ -619,7 +636,8 @@ def sheet_rows(
         definitions = _defs_for_metatile(catalog, pair, metatile)
         if not definitions:
             continue
-        states = max(len(definition.frame_paths) for definition in definitions)
+        frame_states = max(len(definition.frame_paths) for definition in definitions)
+        states = frame_states + (1 if BASE_STATE_FIRST else 0)
         manifest = {
             "kind": "metatile",
             "metatile_id": metatile_id,
@@ -700,15 +718,49 @@ def sheet_rows(
                 "tileset": active_door.tileset,
                 "part": part,
                 "parts": list(active_door.parts),
-                "states": len(active_door.frame_offsets),
+                "states": len(active_door.frame_offsets)
+                + (1 if BASE_STATE_FIRST else 0),
                 "frame_path": active_door.frame_path,
                 "frame_offsets": active_door.frame_offsets,
                 "frame_tile_count": active_door.frame_tile_count,
                 "palette_banks": active_door.palette_banks,
                 "subtile_offsets": subtile_offsets,
             }
-            rows.append(AnimationRow("door", len(active_door.frame_offsets), manifest))
+            rows.append(
+                AnimationRow(
+                    "door",
+                    len(active_door.frame_offsets) + (1 if BASE_STATE_FIRST else 0),
+                    manifest,
+                )
+            )
     return rows
+
+
+def _render_map_cell(
+    pair: TilesetPair,
+    blocks: list[int],
+    width: int,
+    x: int,
+    y: int,
+    layers: tuple[int, ...] = (0, 1, 2),
+) -> bytes | None:
+    if x < 0 or y < 0:
+        return None
+    index = y * width + x
+    if index >= len(blocks):
+        return None
+    metatile_id = blocks[index] & pair.project.settings.metatile_id_mask
+    try:
+        metatile = pair.metatile(metatile_id)
+    except MapEditorError:
+        return None
+    out = bytearray(CELL * CELL * 4)
+    for layer in layers:
+        patch = pair.render_layer_patch(metatile, layer)
+        for offset in range(0, len(patch), 4):
+            if patch[offset + 3]:
+                out[offset : offset + 4] = patch[offset : offset + 4]
+    return bytes(out)
 
 
 def export_animation_sheet(
@@ -716,14 +768,18 @@ def export_animation_sheet(
     pair: TilesetPair,
     blocks: list[int],
     directory,
+    layout=None,
 ) -> tuple[dict, object]:
     rows = sheet_rows(project, pair, blocks)
     columns = max((row.states for row in rows), default=1)
     sheet = Image.new("RGBA", (columns * CELL, max(1, len(rows)) * CELL), (0, 0, 0, 0))
 
     catalog = scan_animation_catalog(project)
+    base_columns = 1 if BASE_STATE_FIRST else 0
     for row_index, row in enumerate(rows):
-        for state in range(row.states):
+        for column in range(row.states):
+            frame_index = column - base_columns
+            is_base = column < base_columns
             if row.kind == "metatile":
                 metatile_id = row.data["metatile_id"]
                 metatile = pair.metatile(metatile_id)
@@ -734,9 +790,27 @@ def export_animation_sheet(
                 definitions = [
                     definition for definition in definitions if definition is not None
                 ]
-                cell = _render_metatile_state(
-                    project, pair, metatile, definitions, state
-                )
+                if is_base:
+                    cell = None
+                    if layout is not None:
+                        width = layout.width
+                        coords = [
+                            (index % width, index // width)
+                            for index, word in enumerate(blocks)
+                            if word & project.settings.metatile_id_mask == metatile_id
+                        ]
+                        if coords:
+                            cell = _render_map_cell(
+                                pair, blocks, width, coords[0][0], coords[0][1]
+                            )
+                    if cell is None:
+                        cell = _render_metatile_state(
+                            project, pair, metatile, definitions, 0
+                        )
+                else:
+                    cell = _render_metatile_state(
+                        project, pair, metatile, definitions, frame_index
+                    )
             else:
                 door = next(
                     (
@@ -758,11 +832,38 @@ def export_animation_sheet(
                     )
                 if door is None:
                     continue
-                cell = _render_door_part(project, pair, door, state, row.data["part"])
+                if is_base:
+                    cell = None
+                    if layout is not None:
+                        width = layout.width
+                        coords = [
+                            (index % width, index // width)
+                            for index, word in enumerate(blocks)
+                            if word & project.settings.metatile_id_mask == door.metatile_id
+                        ]
+                        if coords:
+                            part = int(row.data["part"])
+                            part_x, part_y = door.part_positions[part]
+                            cell = _render_map_cell(
+                                pair,
+                                blocks,
+                                width,
+                                coords[0][0] + part_x,
+                                coords[0][1] + part_y,
+                                layers=(0,),
+                            )
+                    if cell is None:
+                        cell = _render_door_part(
+                            project, pair, door, 0, row.data["part"]
+                        )
+                else:
+                    cell = _render_door_part(
+                        project, pair, door, frame_index, row.data["part"]
+                    )
             row.cells.append(cell)
             sheet.paste(
                 Image.frombytes("RGBA", (CELL, CELL), cell),
-                (state * CELL, row_index * CELL),
+                (column * CELL, row_index * CELL),
             )
 
     sheet_path = directory / ANIMATION_SHEET_NAME
@@ -771,6 +872,7 @@ def export_animation_sheet(
     manifest = {
         "format": SHEET_FORMAT,
         "version": SHEET_VERSION,
+        "base_state_first": BASE_STATE_FIRST,
         "cell_size": CELL,
         "columns": columns,
         "sheet_sha256": hashlib.sha256(sheet_path.read_bytes()).hexdigest(),
@@ -1134,6 +1236,7 @@ def _refresh_door_sheet_rows(
     if not changed_keys:
         return
     doors = {door.key: door for door in scan_animation_catalog(project).door_defs}
+    base_columns = _base_state_columns(manifest)
     refreshed = 0
     for row_index, row in enumerate(rows):
         if row.get("kind") != "door" or row.get("key") not in changed_keys:
@@ -1142,13 +1245,16 @@ def _refresh_door_sheet_rows(
         if door is None:
             continue
         part = int(row.get("part", 0))
-        states = min(int(row.get("states", 0)), len(door.frame_offsets))
+        frame_states = min(
+            max(0, int(row.get("states", 0)) - base_columns),
+            len(door.frame_offsets),
+        )
         row["palette_banks"] = list(door.palette_banks)
-        for state in range(states):
-            cell = _render_door_part(project, pair, door, state, part)
+        for frame_index in range(frame_states):
+            cell = _render_door_part(project, pair, door, frame_index, part)
             sheet.paste(
                 Image.frombytes("RGBA", (CELL, CELL), cell),
-                (state * CELL, row_index * CELL),
+                ((frame_index + base_columns) * CELL, row_index * CELL),
             )
         refreshed += 1
     if refreshed and not dry_run:
@@ -1457,6 +1563,7 @@ def _refresh_animation_sheet_rows(
         return
     catalog = scan_animation_catalog(project)
     rows = manifest.get("rows", [])
+    base_columns = _base_state_columns(manifest)
     refreshed = 0
     for row_index, row in enumerate(rows):
         if row.get("kind") == "metatile":
@@ -1474,13 +1581,16 @@ def _refresh_animation_sheet_rows(
             ]
             if not definitions:
                 continue
-            for state in range(min(int(row.get("states", 0)), 256)):
+            frame_states = min(
+                max(0, int(row.get("states", 0)) - base_columns), 256
+            )
+            for frame_index in range(frame_states):
                 cell = _render_metatile_state(
-                    project, pair, metatile, definitions, state
+                    project, pair, metatile, definitions, frame_index
                 )
                 sheet.paste(
                     Image.frombytes("RGBA", (CELL, CELL), cell),
-                    (state * CELL, row_index * CELL),
+                    ((frame_index + base_columns) * CELL, row_index * CELL),
                 )
             refreshed += 1
         elif row.get("kind") == "door":
@@ -1501,11 +1611,15 @@ def _refresh_animation_sheet_rows(
             if door is None:
                 continue
             part = int(row.get("part", 0))
-            for state in range(min(int(row.get("states", 0)), len(door.frame_offsets))):
-                cell = _render_door_part(project, pair, door, state, part)
+            frame_states = min(
+                max(0, int(row.get("states", 0)) - base_columns),
+                len(door.frame_offsets),
+            )
+            for frame_index in range(frame_states):
+                cell = _render_door_part(project, pair, door, frame_index, part)
                 sheet.paste(
                     Image.frombytes("RGBA", (CELL, CELL), cell),
-                    (state * CELL, row_index * CELL),
+                    ((frame_index + base_columns) * CELL, row_index * CELL),
                 )
             refreshed += 1
     if not refreshed:
@@ -1537,6 +1651,7 @@ def _append_new_animation_rows(
     extras: list[dict | None] = [None] * extra_row_count
     rendered: dict[int, list[bytes]] = {}
     ignored_columns: list[str] = []
+    base_columns = _base_state_columns(manifest)
 
     for row_y, new_id, tileset, painted, definition, _paths in new_metatile_rows:
         metatile = tileset.metatile_at(new_id)
@@ -1546,15 +1661,24 @@ def _append_new_animation_rows(
                 f"row {row_y + 1}: {painted - states} extra column(s) beyond "
                 f"{definition.key}'s {states} frame(s)"
             )
-        cells = [
+        frame_cells = [
             _render_metatile_state(project, pair, metatile, [definition], state)
             for state in range(states)
         ]
+        base_cells = (
+            [
+                _render_metatile_state(
+                    project, pair, metatile, [definition], 0
+                )
+            ]
+            if base_columns
+            else []
+        )
         extras[row_y - row_count] = {
             "kind": "metatile",
             "metatile_id": new_id,
             "tileset": tileset.name,
-            "states": states,
+            "states": base_columns + states,
             "animations": [
                 {
                     "key": definition.key,
@@ -1565,7 +1689,7 @@ def _append_new_animation_rows(
                 }
             ],
         }
-        rendered[row_y - row_count] = cells
+        rendered[row_y - row_count] = base_cells + frame_cells
 
     for start_extra, door in new_door_rows:
         parts = door.parts[0] * door.parts[1]
@@ -1592,26 +1716,29 @@ def _append_new_animation_rows(
                 "tileset": door.tileset,
                 "part": part,
                 "parts": list(door.parts),
-                "states": states,
+                "states": base_columns + states,
                 "frame_path": door.frame_path,
                 "frame_offsets": door.frame_offsets,
                 "frame_tile_count": door.frame_tile_count,
                 "palette_banks": door.palette_banks,
                 "subtile_offsets": subtile_offsets,
             }
-            rendered[extra_index] = [
+            frame_cells = [
                 _render_door_part(project, pair, door, state, part)
                 for state in range(states)
             ]
+            rendered[extra_index] = (
+                [frame_cells[0]] + frame_cells if base_columns else frame_cells
+            )
             row_y = row_count + extra_index
             painted = 0
             for column in range(sheet.width // CELL):
                 if _cell_has_pixels(_cell_rgba(sheet, column, row_y)):
                     painted = max(painted, column + 1)
-            if painted > states:
+            if painted > base_columns + states:
                 ignored_columns.append(
-                    f"row {row_y + 1}: {painted - states} extra column(s) beyond "
-                    f"the door's {states} state(s)"
+                    f"row {row_y + 1}: {painted - base_columns - states} extra "
+                    f"column(s) beyond the door's {states} state(s)"
                 )
 
     max_states = max(
@@ -1627,10 +1754,10 @@ def _append_new_animation_rows(
     for extra_index, cells in rendered.items():
         row_y = row_count + extra_index
         sheet.paste(transparent, (0, row_y * CELL))
-        for state, cell in enumerate(cells):
+        for column, cell in enumerate(cells):
             sheet.paste(
                 Image.frombytes("RGBA", (CELL, CELL), cell),
-                (state * CELL, row_y * CELL),
+                (column * CELL, row_y * CELL),
             )
 
     manifest_rows = list(manifest.get("rows", []))
@@ -1733,6 +1860,7 @@ def apply_animation_sheet(
             f"({columns} columns, {len(rows)} rows)."
         )
     sheet_columns = sheet.width // CELL
+    base_columns = _base_state_columns(manifest)
 
     catalog = scan_animation_catalog(project)
     original_primary_palettes = [list(colors) for colors in pair.primary.palettes]
@@ -1769,19 +1897,21 @@ def apply_animation_sheet(
             if not row_definitions:
                 continue
             states_total = int(row.get("states", 0))
-            for state in range(states_total):
-                cell = _cell_rgba(sheet, state, row_index)
+            animation_states = max(0, states_total - base_columns)
+            for frame_index in range(animation_states):
+                column = frame_index + base_columns
+                cell = _cell_rgba(sheet, column, row_index)
                 with _using_palettes(
                     pair, original_primary_palettes, original_secondary_palettes
                 ):
                     rendered = _render_metatile_state(
-                        project, pair, metatile, row_definitions, state
+                        project, pair, metatile, row_definitions, frame_index
                     )
                 if rendered == cell:
                     continue
                 for definition in row_definitions:
                     frame_count = len(definition.frame_paths)
-                    if state >= frame_count:
+                    if frame_index >= frame_count:
                         continue
                     for layer in range(3):
                         entries = owner.entries_for_layer(metatile, layer)
@@ -1804,19 +1934,19 @@ def apply_animation_sheet(
                                 pair,
                                 patch,
                                 entry.palette,
-                                f"{definition.key} frame {state} tile {local_tile}",
+                                f"{definition.key} frame {frame_index} tile {local_tile}",
                             )
                             canonical = flip_pattern(pattern, entry.hflip, entry.vflip)
                             frame_map = frame_updates.setdefault(
                                 definition.key, {}
-                            ).setdefault(state, {})
+                            ).setdefault(frame_index, {})
                             _set_pattern(
                                 frame_map,
                                 local_tile,
                                 canonical,
-                                f"{definition.key} frame {state} tile {local_tile}",
+                                f"{definition.key} frame {frame_index} tile {local_tile}",
                             )
-                            if state == 0:
+                            if frame_index == 0:
                                 _set_pattern(
                                     static_updates,
                                     range_start + local_tile,
@@ -1836,15 +1966,16 @@ def apply_animation_sheet(
                 else:
                     definition = row_definitions[0]
                     frame_count = len(definition.frame_paths)
-                    if states_total != frame_count:
+                    if animation_states != frame_count:
                         result.warnings.append(
                             f"{definition.key}: added states start after column "
-                            f"{states_total}, but the animation has {frame_count} frames; "
-                            "extra columns were ignored."
+                            f"{states_total}, but the animation has {frame_count} "
+                            "frames; extra columns were ignored."
                         )
                     else:
-                        for state in range(states_total, extra_last + 1):
-                            cell = _cell_rgba(sheet, state, row_index)
+                        for column in range(states_total, extra_last + 1):
+                            frame_index = column - base_columns
+                            cell = _cell_rgba(sheet, column, row_index)
                             for layer in range(3):
                                 entries = owner.entries_for_layer(metatile, layer)
                                 for subtile, entry in enumerate(entries):
@@ -1866,7 +1997,7 @@ def apply_animation_sheet(
                                         pair,
                                         patch,
                                         entry.palette,
-                                        f"{definition.key} new frame {state}",
+                                        f"{definition.key} new frame {frame_index}",
                                     )
                                     canonical = flip_pattern(
                                         pattern, entry.hflip, entry.vflip
@@ -1874,10 +2005,10 @@ def apply_animation_sheet(
                                     _set_pattern(
                                         frame_updates.setdefault(
                                             definition.key, {}
-                                        ).setdefault(state, {}),
+                                        ).setdefault(frame_index, {}),
                                         local_tile,
                                         canonical,
-                                        f"{definition.key} new frame {state} tile {local_tile}",
+                                        f"{definition.key} new frame {frame_index} tile {local_tile}",
                                     )
 
         elif row.get("kind") == "door":
@@ -1909,18 +2040,21 @@ def apply_animation_sheet(
             subtile_offsets = row.get(
                 "subtile_offsets", [int(row.get("index_offset", 0))] * 4
             )
-            states = min(int(row.get("states", 0)), len(door.frame_offsets))
-            for state in range(states):
-                cell = _cell_rgba(sheet, state, row_index)
+            states_total = int(row.get("states", 0))
+            animation_states = max(0, states_total - base_columns)
+            frame_states = min(animation_states, len(door.frame_offsets))
+            for frame_index in range(frame_states):
+                column = frame_index + base_columns
+                cell = _cell_rgba(sheet, column, row_index)
                 with _using_palettes(
                     pair, original_primary_palettes, original_secondary_palettes
                 ):
                     rendered_door = _render_door_part(
-                        project, pair, compare_door, state, part
+                        project, pair, compare_door, frame_index, part
                     )
                 if rendered_door == cell:
                     continue
-                start = door.frame_offsets[state] + part * 4
+                start = door.frame_offsets[frame_index] + part * 4
                 for subtile in range(4):
                     bank_index = part * 4 + subtile
                     palette_bank = (
@@ -1935,7 +2069,7 @@ def apply_animation_sheet(
                         pair,
                         patch,
                         palette_bank,
-                        f"{door.key} state {state} part {part} subtile {subtile}",
+                        f"{door.key} state {frame_index} part {part} subtile {subtile}",
                     )
                     if chosen_bank != palette_bank:
                         door_palette_updates.setdefault(door.palettes_var, {})[
@@ -1956,18 +2090,21 @@ def apply_animation_sheet(
                         door_updates.setdefault(door.frame_path, {}),
                         start + subtile,
                         stored,
-                        f"{door.key} state {state} part {part}",
+                        f"{door.key} state {frame_index} part {part}",
                     )
             extra_last = -1
-            for column in range(states, sheet_columns):
+            for column in range(states_total, sheet_columns):
                 if _cell_has_pixels(_cell_rgba(sheet, column, row_index)):
                     extra_last = column
-            if extra_last >= states:
-                for state in range(states, extra_last + 1):
-                    cell = _cell_rgba(sheet, state, row_index)
+            if extra_last >= states_total:
+                existing_states = len(door.frame_offsets)
+                for column in range(states_total, extra_last + 1):
+                    frame_index = column - base_columns
+                    cell = _cell_rgba(sheet, column, row_index)
                     new_offset = (
                         door.frame_offsets[-1]
-                        + (state - states + 1) * door.frame_tile_count
+                        + (frame_index - existing_states + 1)
+                        * door.frame_tile_count
                     )
                     for subtile in range(4):
                         bank_index = part * 4 + subtile
@@ -1983,7 +2120,7 @@ def apply_animation_sheet(
                             pair,
                             patch,
                             palette_bank,
-                            f"{door.key} new state {state} part {part} "
+                            f"{door.key} new state {frame_index} part {part} "
                             f"subtile {subtile}",
                         )
                         if chosen_bank != palette_bank:
@@ -2003,27 +2140,43 @@ def apply_animation_sheet(
                         )
                         _set_pattern(
                             door_new_patterns.setdefault(door.key, {}).setdefault(
-                                state, {}
+                                frame_index, {}
                             ),
                             new_offset + part * 4 + subtile,
                             stored,
-                            f"{door.key} new state {state} part {part}",
+                            f"{door.key} new state {frame_index} part {part}",
                         )
                 door_new_state_count[door.key] = max(
-                    door_new_state_count.get(door.key, 0), extra_last + 1
+                    door_new_state_count.get(door.key, 0),
+                    extra_last - base_columns + 1,
                 )
     extra_row_count = sheet.height // CELL - len(rows)
     door_plans: list[NewDoorPlan] = []
     used_door_names: set[str] = set()
+
+    def split_extra_row(row_y: int) -> tuple[bytes | None, list[tuple[int, bytes]]]:
+        base_cell = None
+        frame_pairs: list[tuple[int, bytes]] = []
+        for column in range(sheet_columns):
+            cell = _cell_rgba(sheet, column, row_y)
+            if not _cell_has_pixels(cell):
+                continue
+            if column < base_columns:
+                base_cell = cell
+            else:
+                frame_pairs.append((column - base_columns, cell))
+        return base_cell, frame_pairs
+
     extra_index = 0
     while extra_index < extra_row_count:
         row_y = len(rows) + extra_index
-        cells: list[tuple[int, bytes]] = []
-        for column in range(sheet_columns):
-            cell = _cell_rgba(sheet, column, row_y)
-            if _cell_has_pixels(cell):
-                cells.append((column, cell))
-        if not cells:
+        base_cell, frame_pairs = split_extra_row(row_y)
+        if not frame_pairs:
+            if base_cell is not None:
+                result.warnings.append(
+                    f"Animated sheet row {row_y} only paints the base reference "
+                    "column; no animation frames were defined and the row was ignored."
+                )
             extra_index += 1
             continue
         if prompt_extra_row is None:
@@ -2035,7 +2188,7 @@ def apply_animation_sheet(
             extra_index += 1
             continue
         choice = prompt_extra_row(
-            extra_index, max(column for column, _cell in cells) + 1
+            extra_index, max(frame_index for frame_index, _cell in frame_pairs) + 1
         )
         if not choice or choice.get("kind") == "skip":
             extra_index += 1
@@ -2056,18 +2209,16 @@ def apply_animation_sheet(
                 extra_index += 1
                 continue
             part_count = base.parts[0] * base.parts[1]
-            part_rows = [cells]
+            part_rows = [frame_pairs]
+            base_cells = [base_cell]
             consumed = 1
             while (
                 part_count > len(part_rows) and extra_index + consumed < extra_row_count
             ):
                 next_y = len(rows) + extra_index + consumed
-                next_cells: list[tuple[int, bytes]] = []
-                for column in range(sheet_columns):
-                    cell = _cell_rgba(sheet, column, next_y)
-                    if _cell_has_pixels(cell):
-                        next_cells.append((column, cell))
-                part_rows.append(next_cells)
+                next_base, next_frames = split_extra_row(next_y)
+                part_rows.append(next_frames)
+                base_cells.append(next_base)
                 consumed += 1
             if len(part_rows) < part_count:
                 result.warnings.append(
@@ -2090,6 +2241,7 @@ def apply_animation_sheet(
                     name=name,
                     part_rows=part_rows,
                     start_extra=extra_index,
+                    base_cells=base_cells,
                 )
             )
             extra_index += consumed
@@ -2099,9 +2251,11 @@ def apply_animation_sheet(
             target_tileset = (
                 pair.secondary if target_kind == "secondary" else pair.primary
             )
-            frame_count = max(1, int(choice.get("frames", len(cells)) or len(cells)))
-            by_column = dict(cells)
-            last_cell = cells[0][1]
+            frame_count = max(
+                1, int(choice.get("frames", len(frame_pairs)) or len(frame_pairs))
+            )
+            by_column = dict(frame_pairs)
+            last_cell = frame_pairs[0][1]
             frame_cells: list[bytes] = []
             for frame in range(frame_count):
                 cell = by_column.get(frame)
@@ -2180,11 +2334,11 @@ def apply_animation_sheet(
             new_id = target_tileset.allocate_metatile(entries, attribute)
             metatile = target_tileset.metatile_at(new_id)
             if not dry_run:
-                for column, _cell in cells:
-                    if column >= len(definition.frame_paths):
+                for frame_index, _cell in frame_pairs:
+                    if frame_index >= len(definition.frame_paths):
                         continue
                     signature = _metatile_state_signature(
-                        project, pair, metatile, [definition], column
+                        project, pair, metatile, [definition], frame_index
                     )
                     result.extra_metatile_states.setdefault(signature, []).append(
                         new_id
@@ -2208,7 +2362,7 @@ def apply_animation_sheet(
                     row_y,
                     new_id,
                     target_tileset,
-                    len(cells),
+                    max((index for index, _cell in frame_pairs), default=-1) + 1,
                     definition,
                     list(definition.frame_paths),
                 )
@@ -2271,7 +2425,7 @@ def apply_animation_sheet(
                 row_y,
                 new_id,
                 target_tileset,
-                len(cells),
+                max((index for index, _cell in frame_pairs), default=-1) + 1,
                 definition,
                 list(definition.frame_paths),
             )
@@ -2486,7 +2640,7 @@ def apply_animation_sheet(
             door.size_name = new_size
             for row in rows:
                 if row.get("kind") == "door" and row.get("key") == key:
-                    row["states"] = new_states
+                    row["states"] = base_columns + new_states
                     row["frame_offsets"] = list(new_offsets)
                     row["palette_banks"] = list(door.palette_banks)
             doors_to_refresh.add(key)
@@ -2522,6 +2676,7 @@ def apply_animation_sheet(
     for plan in door_plans:
         new_door = _apply_new_door_plan(project, pair, plan, result, dry_run)
         new_door_rows.append((plan.start_extra, new_door))
+        result.new_door_plans.append((plan, new_door))
         clear_tile_pattern_cache()
     if not dry_run:
         _refresh_animation_sheet_rows(

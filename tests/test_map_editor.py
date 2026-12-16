@@ -36,6 +36,7 @@ from ptmap.animations import (
     scan_animation_catalog,
     scan_project_animations,
 )
+from ptmap.animation_sheet import _render_map_cell
 from ptmap.import_map import ImportMap
 from ptmap.palette_planner import plan_bank_colors
 from ptmap.project import Project
@@ -324,6 +325,28 @@ static void TilesetAnim_TestPrimary(u16 timer)
     make_tileset(
         "secondary", "test_secondary", [transparent, green], secondary_metatiles, [0]
     )
+
+
+def make_synthetic_dual_project(root: Path) -> None:
+    make_synthetic_triple_project(root)
+    header = root / "include" / "fieldmap.h"
+    text = header.read_text(encoding="ascii")
+    text = text.replace(
+        "#define NUM_TILES_PER_METATILE 12", "#define NUM_TILES_PER_METATILE 8"
+    )
+    header.write_text(text, encoding="ascii")
+    for kind, folder in (
+        ("primary", "test_primary"),
+        ("secondary", "test_secondary"),
+    ):
+        path = root / "data" / "tilesets" / kind / folder / "metatiles.bin"
+        words = read_u16(path)
+        dual: list[int] = []
+        for index in range(0, len(words), 12):
+            chunk = words[index : index + 12]
+            dual.extend(chunk[:4])
+            dual.extend(chunk[8:12])
+        path.write_bytes(struct.pack(f"<{len(dual)}H", *dual))
 
 
 def add_cross_tileset_duplicate(root: Path, *, different_secondary: bool) -> None:
@@ -742,11 +765,12 @@ class SyntheticTripleLayerTests(unittest.TestCase):
             )
             with Image.open(export_dir / "animated_metatiles.png") as opened:
                 sheet = opened.convert("RGBA")
-            for state in range(2):
+            for frame_index in range(2):
                 for y in range(16):
                     for x in range(16):
                         sheet.putpixel(
-                            (state * 16 + x, row_index * 16 + y), (0, 255, 0, 255)
+                            ((frame_index + 1) * 16 + x, row_index * 16 + y),
+                            (0, 255, 0, 255),
                         )
             sheet.save(export_dir / "animated_metatiles.png", format="PNG")
 
@@ -782,6 +806,102 @@ class SyntheticTripleLayerTests(unittest.TestCase):
                     bottom.convert("RGBA").getpixel((16, 16)), (0, 255, 0, 255)
                 )
 
+    def test_base_state_column_is_reference_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ptmap-anim-base-") as temp:
+            project = Path(temp) / "project"
+            make_synthetic_triple_project(project)
+            export_dir = Path(temp) / "export"
+            result = run_tool(
+                "export", "TestMap", "--output", str(export_dir), project=project
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            manifest = json.loads(
+                (export_dir / "animated_metatiles.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["version"], 2)
+            self.assertTrue(manifest["base_state_first"])
+            self.assertEqual(manifest["columns"], 3)
+            for row in manifest["rows"]:
+                self.assertEqual(row["states"], 3)
+            row_index = next(
+                index
+                for index, row in enumerate(manifest["rows"])
+                if row["kind"] == "metatile" and row["metatile_id"] == 1
+            )
+            sheet_path = export_dir / "animated_metatiles.png"
+            with Image.open(sheet_path) as opened:
+                sheet = opened.convert("RGBA")
+            for y in range(16):
+                for x in range(16):
+                    sheet.putpixel((x, row_index * 16 + y), (255, 0, 255, 255))
+            sheet.save(sheet_path, format="PNG")
+            anim_dir = project / "data/tilesets/primary/test_primary/anim/water"
+            frames_before = {
+                name: (anim_dir / name).read_bytes() for name in ("0.png", "1.png")
+            }
+            result = run_tool(
+                "import",
+                "TestMap",
+                "--input",
+                str(export_dir),
+                "--on-new",
+                "skip",
+                "--on-remove",
+                "keep",
+                project=project,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn("No changes detected", result.stdout)
+            for name, data in frames_before.items():
+                self.assertEqual((anim_dir / name).read_bytes(), data)
+
+    def test_mixed_size_transparent_layer_is_padded(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ptmap-pad-layer-") as temp:
+            project = Path(temp) / "project"
+            make_synthetic_dual_project(project)
+            export_dir = Path(temp) / "export"
+            result = run_tool(
+                "export", "TestMap", "--output", str(export_dir), project=project
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            middle_path = export_dir / "middle.png"
+            middle_before = middle_path.read_bytes()
+            with Image.open(middle_path) as middle:
+                self.assertEqual(middle.size, (64, 64))
+            for name in ("bottom", "top"):
+                path = export_dir / f"{name}.png"
+                with Image.open(path) as opened:
+                    original = opened.convert("RGBA")
+                expanded = Image.new("RGBA", (5 * 16, 4 * 16), (0, 0, 0, 0))
+                expanded.paste(original, (0, 0))
+                expanded.save(path, format="PNG")
+            for name in ("bottom", "top"):
+                png_patch(
+                    export_dir / f"{name}.png",
+                    (1 * 16, 1 * 16),
+                    (4 * 16, 0),
+                )
+            result = run_tool(
+                "import",
+                "TestMap",
+                "--input",
+                str(export_dir),
+                "--on-new",
+                "skip",
+                "--on-remove",
+                "keep",
+                project=project,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn("padded as a transparent layer", result.stdout)
+            with Image.open(middle_path) as middle:
+                self.assertEqual(middle.size, (64, 64))
+            self.assertEqual(middle_path.read_bytes(), middle_before)
+            layouts = json.loads(
+                (project / "data/layouts/layouts.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(layouts["layouts"][0]["width"], 5)
+
     def test_add_animation_state_appends_frame_and_source(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ptmap-anim-state-") as temp:
             project = Path(temp) / "project"
@@ -806,7 +926,7 @@ class SyntheticTripleLayerTests(unittest.TestCase):
             for y in range(16):
                 for x in range(16):
                     expanded.putpixel(
-                        (2 * 16 + x, row_index * 16 + y), (0, 255, 0, 255)
+                        (3 * 16 + x, row_index * 16 + y), (0, 255, 0, 255)
                     )
             expanded.save(export_dir / "animated_metatiles.png", format="PNG")
 
@@ -843,7 +963,7 @@ class SyntheticTripleLayerTests(unittest.TestCase):
                 for row in refreshed["rows"]
                 if row["kind"] == "metatile" and row["metatile_id"] == 1
             )
-            self.assertEqual(row["states"], 3)
+            self.assertEqual(row["states"], 4)
 
     def test_map_cell_matching_animation_state_is_identified(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ptmap-anim-state-match-") as temp:
@@ -864,7 +984,7 @@ class SyntheticTripleLayerTests(unittest.TestCase):
             )
             with Image.open(export_dir / "animated_metatiles.png") as opened:
                 state = opened.convert("RGBA").crop(
-                    (16, row_index * 16, 32, (row_index + 1) * 16)
+                    (2 * 16, row_index * 16, 3 * 16, (row_index + 1) * 16)
                 )
             for name in ("bottom", "middle", "top"):
                 path = export_dir / f"{name}.png"
@@ -953,6 +1073,55 @@ class SyntheticTripleLayerTests(unittest.TestCase):
                 / "data/tilesets/secondary/test_secondary/metatile_attributes.bin"
             )
             self.assertEqual(attributes[-1] & 0xFF, 1)
+
+    def test_replace_keeps_metatile_remapped_in_new_area(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ptmap-replace-remap-") as temp:
+            project = Path(temp) / "project"
+            make_synthetic_triple_project(project)
+            export_dir = Path(temp) / "export"
+            result = run_tool(
+                "export", "TestMap", "--output", str(export_dir), project=project
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            for name in ("bottom", "middle", "top"):
+                path = export_dir / f"{name}.png"
+                with Image.open(path) as opened:
+                    original = opened.convert("RGBA")
+                expanded = Image.new("RGBA", (5 * 16, 4 * 16), (0, 0, 0, 0))
+                expanded.paste(original, (0, 0))
+                expanded.save(path, format="PNG")
+                png_patch(path, (1 * 16, 0), (4 * 16, 0))
+                with Image.open(path) as opened:
+                    image = opened.convert("RGBA")
+                fill = (0, 255, 0, 255) if name == "bottom" else (0, 0, 0, 0)
+                image.paste(fill, (1 * 16, 0, 2 * 16, 1 * 16))
+                image.save(path, format="PNG")
+            result = run_tool(
+                "import",
+                "TestMap",
+                "--input",
+                str(export_dir),
+                "--on-new",
+                "replace",
+                "--on-remove",
+                "keep",
+                project=project,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            layouts = json.loads(
+                (project / "data/layouts/layouts.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(layouts["layouts"][0]["width"], 5)
+            blocks = read_u16(project / "data/layouts/Test/map.bin")
+            self.assertEqual(blocks[4] & 0x3FF, 2)
+            loaded = Project(project)
+            target = loaded.resolve("TestMap")
+            loaded.use_layout_settings(target.layout)
+            pair = loaded.load_tileset_pair(target.layout)
+            self.assertEqual(
+                pair.render_layer_patch(pair.metatile(2), 0)[:4],
+                bytes((255, 0, 0, 255)),
+            )
 
     def test_tiny_edit_reuses_existing_tile(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ptmap-fuzzy-tile-") as temp:
@@ -2309,7 +2478,7 @@ class SyntheticDoorTests(unittest.TestCase):
             with Image.open(sheet_path) as opened:
                 sheet = opened.convert("RGBA")
             part_row = next(index for index, row in door_rows if row["part"] == 1)
-            state = 2
+            state = 3
             for y in range(16):
                 for x in range(16):
                     sheet.putpixel(
@@ -2348,6 +2517,160 @@ class SyntheticDoorTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
             self.assertEqual(door_png.read_bytes(), snapshot)
 
+    def test_door_base_state_round_trip_and_reference_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ptmap-doorbase-") as temp:
+            project = Path(temp) / "project"
+            make_synthetic_1x2_door_project(project)
+            export_dir = Path(temp) / "export"
+            result = run_tool(
+                "export", "TestMap", "--output", str(export_dir), project=project
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            manifest = json.loads(
+                (export_dir / "animated_metatiles.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["version"], 2)
+            self.assertTrue(manifest["base_state_first"])
+            self.assertEqual(manifest["columns"], 4)
+            door_rows = [
+                (index, row)
+                for index, row in enumerate(manifest["rows"])
+                if row["kind"] == "door"
+            ]
+            self.assertEqual({row["states"] for _index, row in door_rows}, {4})
+            loaded = Project(project)
+            target = loaded.resolve("TestMap")
+            loaded.use_layout_settings(target.layout)
+            pair = loaded.load_tileset_pair(target.layout)
+            blocks = loaded.read_blocks(target.layout)
+            catalog = scan_animation_catalog(loaded)
+            door = next(
+                entry
+                for entry in catalog.door_defs
+                if entry.metatile_label == "METATILE_TestSecondary_Door_Small"
+            )
+            sheet_path = export_dir / "animated_metatiles.png"
+            with Image.open(sheet_path) as opened:
+                sheet = opened.convert("RGBA")
+            for row_index, row in door_rows:
+                offset_x, offset_y = door.part_positions[int(row["part"])]
+                expected = _render_map_cell(
+                    pair,
+                    blocks,
+                    target.layout.width,
+                    2 + offset_x,
+                    3 + offset_y,
+                    layers=(0,),
+                )
+                cell = sheet.crop(
+                    (0, row_index * 16, 16, (row_index + 1) * 16)
+                ).tobytes()
+                self.assertEqual(cell, expected)
+            for y in range(16):
+                for x in range(16):
+                    sheet.putpixel((x, door_rows[0][0] * 16 + y), (255, 0, 255, 255))
+            sheet.save(sheet_path, format="PNG")
+            door_png = project / "graphics" / "door_anims" / "small_door.png"
+            snapshot = door_png.read_bytes()
+            result = run_tool(
+                "import",
+                "TestMap",
+                "--input",
+                str(export_dir),
+                "--on-new",
+                "skip",
+                "--on-remove",
+                "keep",
+                project=project,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn("No changes detected", result.stdout)
+            self.assertEqual(door_png.read_bytes(), snapshot)
+
+    def test_new_door_links_painted_map_cell_to_new_metatile(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ptmap-newdoorlink-") as temp:
+            project = Path(temp) / "project"
+            make_synthetic_door_project(project)
+            export_dir = Path(temp) / "export"
+            result = run_tool(
+                "export", "TestMap", "--output", str(export_dir), project=project
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            manifest = json.loads(
+                (export_dir / "animated_metatiles.json").read_text(encoding="utf-8")
+            )
+            rows = len(manifest["rows"])
+            columns = manifest["columns"]
+            sheet_path = export_dir / "animated_metatiles.png"
+            with Image.open(sheet_path) as opened:
+                original = opened.convert("RGBA")
+            sheet = Image.new("RGBA", (columns * 16, (rows + 4) * 16), (0, 0, 0, 0))
+            sheet.paste(original, (0, 0))
+            colors = [
+                (255, 0, 0, 255),
+                (0, 255, 0, 255),
+                (0, 0, 255, 255),
+                (255, 0, 0, 255),
+            ]
+            for part, color in enumerate(colors):
+                for y in range(16):
+                    for x in range(16):
+                        sheet.putpixel((x, (rows + part) * 16 + y), (255, 0, 255, 255))
+                        sheet.putpixel((16 + x, (rows + part) * 16 + y), color)
+            sheet.save(sheet_path, format="PNG")
+
+            secondary_dir = (
+                project / "data" / "tilesets" / "secondary" / "test_secondary"
+            )
+            old_door_entries = read_u16(secondary_dir / "metatiles.bin")[12:24]
+
+            # 2x2 LEFT door anchored at (1,1): part0 (1,0), part1 (1,1),
+            # part2 (2,0), part3 (2,1).
+            placements = {
+                (1, 0): colors[0],
+                (1, 1): colors[1],
+                (2, 0): colors[2],
+                (2, 1): colors[3],
+            }
+            for layer_name in ("bottom", "middle", "top"):
+                path = export_dir / f"{layer_name}.png"
+                with Image.open(path) as opened:
+                    image = opened.convert("RGBA")
+                for (x, y), color in placements.items():
+                    fill = color if layer_name == "bottom" else (0, 0, 0, 0)
+                    image.paste(fill, (x * 16, y * 16, (x + 1) * 16, (y + 1) * 16))
+                image.save(path, format="PNG")
+            result = run_tool(
+                "import",
+                "TestMap",
+                "--input",
+                str(export_dir),
+                "--on-new",
+                "replace",
+                "--on-remove",
+                "keep",
+                "--on-extra-animation-row",
+                "ask",
+                input_text="d\n1\nTestLinkedDoor\n",
+                project=project,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            labels = (
+                project / "include" / "constants" / "metatile_labels.h"
+            ).read_text(encoding="utf-8")
+            self.assertIn("#define METATILE_TestSecondary_Door_TestLinkedDoor", labels)
+            blocks = read_u16(project / "data/layouts/Test/map.bin")
+            self.assertEqual(blocks[1 * 4 + 1] & 0x3FF, 0x202)
+            loaded = Project(project)
+            target = loaded.resolve("TestMap")
+            loaded.use_layout_settings(target.layout)
+            pair = loaded.load_tileset_pair(target.layout)
+            patch = pair.render_layer_patch(pair.metatile(0x202), 0)
+            self.assertEqual(patch[:4], bytes((0, 255, 0, 255)))
+            self.assertEqual(
+                list(pair.metatile(0x201)), [TileRef.from_word(w) for w in old_door_entries]
+            )
+
     def test_door_2x2_edit_and_noop_reimport(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ptmap-door-") as temp:
             project = Path(temp) / "project"
@@ -2376,7 +2699,7 @@ class SyntheticDoorTests(unittest.TestCase):
             with Image.open(sheet_path) as opened:
                 sheet = opened.convert("RGBA")
             part_row = door_rows[2][0]
-            state = 1
+            state = 2
             for y in range(16):
                 for x in range(16):
                     sheet.putpixel(
@@ -2450,7 +2773,9 @@ class SyntheticDoorTests(unittest.TestCase):
                 sheet = opened.convert("RGBA")
             for y in range(16):
                 for x in range(16):
-                    sheet.putpixel((x, part_row * 16 + y), (255, 255, 0, 255))
+                    sheet.putpixel(
+                        (16 + x, part_row * 16 + y), (255, 255, 0, 255)
+                    )
             sheet.save(sheet_path, format="PNG")
 
             result = run_tool(
@@ -2561,7 +2886,7 @@ class SyntheticDoorTests(unittest.TestCase):
                 for row in manifest["rows"]
                 if row["kind"] == "door"
             }
-            self.assertEqual(states_by_part, {0: 4, 1: 4, 2: 4, 3: 4})
+            self.assertEqual(states_by_part, {0: 5, 1: 5, 2: 5, 3: 5})
             frame_offsets = next(
                 row["frame_offsets"]
                 for row in manifest["rows"]
@@ -2596,6 +2921,10 @@ class SyntheticDoorTests(unittest.TestCase):
                 for x in range(16):
                     sheet.putpixel((x, rows * 16 + y), (255, 0, 0, 255))
                     sheet.putpixel((16 + x, rows * 16 + y), (0, 0, 255, 255))
+                    if columns >= 3:
+                        sheet.putpixel(
+                            (32 + x, rows * 16 + y), (0, 255, 0, 255)
+                        )
             sheet.save(sheet_path, format="PNG")
 
             result = run_tool(
@@ -2644,6 +2973,7 @@ class SyntheticDoorTests(unittest.TestCase):
             self.assertEqual(len(manifest["rows"]), rows + 1)
             new_row = manifest["rows"][-1]
             self.assertEqual(new_row["kind"], "metatile")
+            self.assertEqual(new_row["states"], 3)
             self.assertEqual(
                 new_row["animations"][0]["key"], "gTileset_TestSecondary/torch"
             )
@@ -2694,7 +3024,14 @@ class SyntheticDoorTests(unittest.TestCase):
             for part, color in enumerate(colors):
                 for y in range(16):
                     for x in range(16):
-                        sheet.putpixel((x, (rows + part) * 16 + y), color)
+                        # Column 0 is the reference base state; only column 1
+                        # (animation frame 0) should be imported.
+                        sheet.putpixel(
+                            (x, (rows + part) * 16 + y), (255, 0, 255, 255)
+                        )
+                        sheet.putpixel(
+                            (16 + x, (rows + part) * 16 + y), color
+                        )
             sheet.save(sheet_path, format="PNG")
 
             source_path = project / "src" / "field_door.c"
@@ -2902,7 +3239,9 @@ class PalettePolicyTests(unittest.TestCase):
                 sheet = opened.convert("RGBA")
             for y in range(16):
                 for x in range(16):
-                    sheet.putpixel((x, row * 16 + y), (255, 0, 255, 255))
+                    sheet.putpixel(
+                        (16 + x, row * 16 + y), (255, 0, 255, 255)
+                    )
             sheet.save(sheet_path, format="PNG")
             result = run_tool(
                 "import",

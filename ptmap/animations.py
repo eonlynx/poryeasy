@@ -551,10 +551,26 @@ def _parse_door_animation_defs(project: Project, text: str) -> list[DoorAnimatio
     sizes.setdefault("DOOR_SIZE_1x2_LEGACY", (1, 2, "sDoorOpenAnimFrames", 8))
     sizes.setdefault("DOOR_SIZE_2x2_LEGACY", (2, 2, "sBigDoorOpenAnimFrames", 16))
 
-    def part_positions(width: int, height: int) -> list[tuple[int, int]]:
+    def part_positions(
+        width: int, height: int, size_name: str
+    ) -> list[tuple[int, int]]:
+        # Offsets are relative to the map cell that stores the door metatile
+        # (the cell the player interacts with). The engine draws a 1x2 door's
+        # top half at (x, y - 1) and its bottom half at (x, y); 2x2 doors are
+        # anchored at their bottom-left (LEFT) or bottom-right (RIGHT) cell.
         if width == 2 and height == 2:
-            return [(0, 0), (0, 1), (1, 0), (1, 1)]
-        return [(x, y) for y in range(height) for x in range(width)]
+            if "RIGHT" in size_name:
+                return [(-1, -1), (-1, 0), (0, -1), (0, 0)]
+            return [(0, -1), (0, 0), (1, -1), (1, 0)]
+        if width == 1 and height == 2:
+            return [(0, -1), (0, 0)]
+        if width == 1 and height == 1:
+            return [(0, 0)]
+        return [
+            (x, y - (height - 1))
+            for y in range(height)
+            for x in range(width)
+        ]
 
     table_match = re.search(
         r"sDoorAnimGraphicsTable\[\]\s*=\s*\{(.*?)\n\};", text, re.DOTALL
@@ -630,7 +646,7 @@ def _parse_door_animation_defs(project: Project, text: str) -> list[DoorAnimatio
                 palette_banks=palettes.get(palettes_name, [1] * (width * height * 4)),
                 metatile_width=mwidth,
                 metatile_height=mheight,
-                part_positions=part_positions(width, height),
+                part_positions=part_positions(width, height, size_name),
                 sound=sound,
                 size_name=size_name,
                 tiles_var=tiles_name,

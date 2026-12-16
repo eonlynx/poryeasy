@@ -45,6 +45,9 @@ The import side is designed for GIMP/Aseprite-style editing:
 * the tool writes `map.bin`, `tiles.png`, `metatiles.bin`,
   `metatile_attributes.bin`, and the generated `-num_tiles` limit in
   `src/data/tilesets/graphics.h` when needed — no manual tileset compilation.
+* untouched old-size transparent layers (for example `middle.png` after
+  expanding only `bottom.png`/`top.png`) are padded into the new canvas with a
+  warning instead of rejecting the mixed sizes.
 
 ## Requirements
 
@@ -346,25 +349,36 @@ where the old map went; there is no automatic image registration.
 ## Animated tiles and doors
 
 Poryeasy exports `animated_metatiles.png`: **one row per animated metatile used
-by the selected map, and one column per animation state**. The same 16x16 cell
-grid is used for every row. `animated_metatiles.json` maps each row to its
-metatile ID, animation name, frame files, destination tile range, door part and
-palette information.
+by the selected map, and one column per animation state**. The first column
+(column 0) is the **base state**: it shows where the animation sits in the map
+(the static map-cell appearance for metatiles, and the bottom/covered map cell
+occupied by each door part) and is a visual reference only. For door rows the
+base state is rendered from the map's bottom layer only, matching the door
+animation frames; static top-layer decorations are not part of the door frame.
+Columns 1..N are the real animation frames 0..N-1. New manifests use format
+version 2 with `"base_state_first": true`; legacy version 1 sheets (all columns
+are animation frames) are still accepted on import. `animated_metatiles.json`
+maps each row to its metatile ID, animation name, frame files, destination tile
+range, door part and palette information.
 
-For normal tileset animations, each cell is the full 16x16 metatile rendered
-with that animation frame. For doors, each row is one 16x16 part of the door
-(e.g. top/bottom for a 1x2 door, or four quadrants for a 2x2 door) and each
-column is an open frame. 1x1, 1x2 and packed 2x2 door layouts are supported; the
-packed `-mwidth`/`-mheight` tile reorder is handled automatically.
+For normal tileset animations, each frame cell is the full 16x16 metatile
+rendered with that animation frame. For doors, each row is one 16x16 part of
+the door (e.g. top/bottom for a 1x2 door, or four quadrants for a 2x2 door) and
+each column is an open frame. 1x1, 1x2 and packed 2x2 door layouts are
+supported; the packed `-mwidth`/`-mheight` tile reorder is handled
+automatically. Door part offsets are engine-relative to the map cell that
+stores the door metatile.
 
 On import:
 
-* If `animated_metatiles.png` is byte-identical to the exported sheet (hash in the
-  manifest), animation processing is skipped entirely. Ordinary map edits do not
-  pay the cost of animation parsing or state rendering.
-* Changed cells are converted back to indexed 8x8 tiles using the metatile or
-  door palette, then written to `data/tilesets/.../anim/*.png` or
-  `graphics/door_anims/*.png`.
+* If `animated_metatiles.png` is byte-identical to the exported sheet (hash in
+  the manifest), animation processing is skipped entirely. Ordinary map edits do
+  not pay the cost of animation parsing or state rendering.
+* The base-state column is never imported: editing only column 0 does not
+  rewrite frame PNGs, door PNGs, or static animated tiles.
+* Changed frame cells (columns 1.. in v2 sheets) are converted back to indexed
+  8x8 tiles using the metatile or door palette, then written to
+  `data/tilesets/.../anim/*.png` or `graphics/door_anims/*.png`.
 * Frame 0 changes also update the static animated tile slots in `tiles.png`, so
   the map's initial frame reflects the new art.
 * Map blocks are matched against every animated state of every animated
@@ -389,6 +403,12 @@ for a 2x2 door, 2 for 1x2 and 1 for 1x1. In interactive mode choose `door`, then
 
 * the base door whose timing, sound and geometry you want to reuse;
 * a name for the new door.
+
+Column 0 of these rows is the base/reference state and is not imported as an
+animation frame; paint the animation frames in columns 1.. in v2 sheets (in a
+legacy version 1 sheet all columns are animation frames). Poryeasy also looks
+for the matching painted map cells and links the door metatile to its anchor
+cell, using the painted cell art as the new door metatile's static art.
 
 Poryeasy then creates:
 
@@ -424,7 +444,8 @@ The animation sheet is **authoritative** for animated graphics:
 
 To add states to an existing animated metatile:
 
-1. Widen `animated_metatiles.png` to the right and paint the new state cell(s).
+1. Widen `animated_metatiles.png` to the right and paint the new state cell(s)
+   (column 0 remains the reference base state).
 2. Import. For a row with a single animation, Poryeasy creates new frame PNGs
    and appends the declarations/frame references to `src/tileset_anims.c`.
 3. The refreshed sheet/manifest is written automatically; re-export is not
@@ -452,6 +473,10 @@ Poryeasy detects them and, in interactive mode, asks whether each row is:
   `QueueAnimTiles_*`, frame arrays, callback/init code and header registration);
 * a **door** (see “Authoring new doors” above); or
 * skip.
+
+In version 2 sheets, column 0 of an extra row is the base/reference state and is
+ignored for animation frames; paint animation frames in columns 1... Legacy
+version 1 sheets treat every column as an animation frame.
 
 for an animated metatile, select the animation, target tileset (secondary by
 default) and optionally a behaviour name/number. Poryeasy creates the metatile
